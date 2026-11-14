@@ -57,7 +57,7 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
 ## Build it yourself
 
 The build is reproducible on Linux. The same source gives the same bytes in any directory and on any
-machine. The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, `wasm32-unknown-unknown`),
+machine. The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0, `wasm32-unknown-unknown`),
 the dependencies in `Cargo.lock`, and `build.sh` rewrites local paths to fixed names.
 
 ```sh

@@ -216,14 +216,14 @@ mod tests {
     }
     fn address(k: &SigningKey) -> String {
         let mut p = vec![0x01, 0x00];
-        p.extend_from_slice(k.verifying_key().to_encoded_point(true).as_bytes());
+        p.extend_from_slice(k.verifying_key().to_sec1_point(true).as_bytes());
         let c = Sha256::digest(Sha256::digest(&p));
         p.extend_from_slice(&c[..4]);
         bs58::encode(p).into_string()
     }
     fn sign(k: &SigningKey, text: &str) -> String {
         let s: Signature = k.sign(text.as_bytes());
-        s.normalize_s().unwrap_or(s).to_der().as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+        s.normalize_s().to_der().as_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
     fn req<'a>(method: &'a str, url: &'a str, body: &'a [u8]) -> Request<'a> {
         Request { method, url, body }

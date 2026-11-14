@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use candid::{CandidType, Deserialize, Principal};
 use k256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use k256::elliptic_curve::scalar::IsHigh;
 use sha2::{Digest, Sha256};
 
 /// Messages live 7 days, the retention Epicbox relays use.
@@ -194,7 +195,7 @@ pub fn decode_key(address: &str) -> Result<Key, String> {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || text.len() > 2 * 80 {
+    if !text.len().is_multiple_of(2) || text.len() > 2 * 80 {
         return None;
     }
     (0..text.len())
@@ -208,7 +209,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 pub fn signed_by(key: &Key, text: &str, signature_hex: &str) -> bool {
     let Some(der) = hex_decode(signature_hex) else { return false };
     let Ok(signature) = Signature::from_der(&der) else { return false };
-    if signature.normalize_s().is_some() {
+    if bool::from(signature.s().is_high()) {
         return false;
     }
     let Ok(verifying) = VerifyingKey::from_sec1_bytes(&key.sec1) else { return false };
@@ -558,7 +559,7 @@ mod tests {
     }
 
     fn address(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(true);
+        let point = key.verifying_key().to_sec1_point(true);
         let mut payload = MAINNET.to_vec();
         payload.extend_from_slice(point.as_bytes());
         let check = Sha256::digest(Sha256::digest(&payload));
@@ -568,7 +569,7 @@ mod tests {
 
     fn sign(key: &SigningKey, text: &str) -> String {
         let sig: Signature = key.sign(text.as_bytes());
-        let der = sig.normalize_s().unwrap_or(sig).to_der();
+        let der = sig.normalize_s().to_der();
         der.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
