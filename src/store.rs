@@ -153,6 +153,71 @@ pub struct CountersExtra {
     pub duplicates: u64,
 }
 
+/// A post that passed `check_slate`: who signed it and where it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedSlate {
+    /// The key in `from`, whose signature over `str` was verified.
+    pub sender: Key,
+    /// The mailbox: the key in `str.destination.public_key`.
+    pub queue: String,
+    /// `domain:port` from `str.destination`.
+    pub relay: String,
+}
+
+/// The checks on a post that need no state: the size of `str`, the keys in `from` and `to`, the
+/// signature over `str` by the key in `from`, and the destination in `str`. Free of the canister,
+/// so front-ends can run the same code before they call the store.
+pub fn check_slate(slate: &PostSlate) -> Result<CheckedSlate, String> {
+    if slate.str.len() > MAX_STR {
+        return Err("Message too large.".into());
+    }
+    let sender = decode_key(&slate.from)?;
+    decode_key(&slate.to)?;
+    if !signed_by(&sender, &slate.str, &slate.signature) {
+        return Err("Error postslate signature.".into());
+    }
+    let (dest, relay) = destination(&slate.str)?;
+    Ok(CheckedSlate { sender, queue: dest.text, relay })
+}
+
+/// An acknowledgement's check, which needs no state: the address key signed the message id.
+pub fn check_made(made: &SignedMade) -> Result<Key, String> {
+    let key = decode_key(&made.address)?;
+    if !signed_by(&key, &made.epicboxmsgid, &made.signature) {
+        return Err("InvalidSignature".into());
+    }
+    Ok(key)
+}
+
+/// A claim's check, which needs no state: the address key signed `epicbox-icp claim <owner>`.
+pub fn check_claim(address: &str, signature: &str, owner: &Principal) -> Result<Key, String> {
+    let key = decode_key(address)?;
+    if !signed_by(&key, &format!("{CLAIM_PREFIX}{}", owner.to_text()), signature) {
+        return Err("InvalidSignature".into());
+    }
+    Ok(key)
+}
+
+/// How a post arrived. Over HTTPS anyone may post, so more limits apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// `post`, from a poster (a front-end or a canister) or a controller.
+    Poster,
+    /// `POST /v1/post`, from anyone.
+    Https,
+}
+
+/// What `check_post` found a post to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accepted {
+    /// Taken before, under this id: the post gets the same id back.
+    Duplicate(u64),
+    /// New. `local`: kept in a mailbox here; otherwise queued for another relay.
+    New { local: bool },
+}
+
+const HOUR_NS: u64 = 3600 * 1_000_000_000;
+
 fn post_digest(slate: &PostSlate) -> String {
     let mut h = Sha256::new();
     h.update(slate.signature.as_bytes());
@@ -304,67 +369,99 @@ impl State {
         }
     }
 
-    /// A post over HTTPS, where anyone may post and the canister pays: limited per sender key.
-    pub fn post_http(&mut self, slate: PostSlate, now_ns: u64) -> Result<String, String> {
-        const HOUR_NS: u64 = 3600 * 1_000_000_000;
-        if let Ok(sender) = decode_key(&slate.from) {
-            let rate = self.http_rate.get_or_insert_with(BTreeMap::new);
-            rate.retain(|_, (start, _)| now_ns.saturating_sub(*start) < HOUR_NS);
-            let entry = rate.entry(sender.text).or_insert((now_ns, 0));
-            if entry.1 >= crate::http::HTTP_POSTS_PER_HOUR {
-                self.counters.refused += 1;
-                return Err("Too many posts from this sender; try again later.".into());
-            }
-            entry.1 += 1;
+    /// Every check a post must pass, without changing anything: `check_slate`, then for HTTPS the
+    /// sender's hourly limit, then duplicates, the mailbox caps and the store cap. The ingress filter
+    /// (`canister_inspect_message`) runs it to refuse junk before the canister pays for it, and
+    /// `post` and `post_http` run it again in the update, so the two cannot drift. Messages past
+    /// their retention count as gone even before `purge` removes them, so the filter never refuses
+    /// a post that the update, after purging, would take.
+    pub fn check_post(&self, slate: &PostSlate, route: Route, now_ns: u64) -> Result<(CheckedSlate, Accepted), String> {
+        let checked = check_slate(slate)?;
+        let live = |m: &Stored| now_ns.saturating_sub(m.posted_ns) < TTL_NS;
+        if route == Route::Https && self.http_posts(&checked.sender.text, now_ns) >= crate::http::HTTP_POSTS_PER_HOUR {
+            return Err("Too many posts from this sender; try again later.".into());
         }
-        self.post(slate, Principal::anonymous(), now_ns)
+        let digest = post_digest(slate);
+        if let Some(&(id, at)) = self.seen.as_ref().and_then(|seen| seen.get(&digest))
+            && now_ns.saturating_sub(at) < TTL_NS
+        {
+            return Ok((checked, Accepted::Duplicate(id)));
+        }
+        let local = self.local_domains.is_empty() || self.local_domains.contains(&checked.relay);
+        if !local && checked.relay.starts_with(':') {
+            return Err("Error parsing message string.".into());
+        }
+        let pending: Vec<&Stored> = self
+            .queues
+            .get(&checked.queue)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.messages.get(id))
+            .filter(|m| live(m))
+            .collect();
+        if pending.len() >= MAX_PENDING_PER_QUEUE {
+            return Err("Mailbox full.".into());
+        }
+        if pending.iter().filter(|m| m.sender == checked.sender.text).count() >= MAX_PENDING_PER_SENDER_AND_QUEUE {
+            return Err("Too many pending messages from this sender.".into());
+        }
+        // Ids grow with time, so the expired ones are the first.
+        if self.messages.len() >= MAX_MESSAGES
+            && self.messages.len() - self.messages.values().take_while(|m| !live(m)).count() >= MAX_MESSAGES
+        {
+            return Err("Store full.".into());
+        }
+        Ok((checked, Accepted::New { local }))
+    }
+
+    /// HTTPS posts taken from this sender key in its current hour.
+    fn http_posts(&self, sender: &str, now_ns: u64) -> u32 {
+        match self.http_rate.as_ref().and_then(|r| r.get(sender)) {
+            Some(&(start, count)) if now_ns.saturating_sub(start) < HOUR_NS => count,
+            _ => 0,
+        }
+    }
+
+    /// A post over HTTPS, where anyone may post and the canister pays: limited per sender key.
+    /// Only posts that pass every check count against the limit, so nobody can use up another
+    /// key's allowance with posts that key did not sign.
+    pub fn post_http(&mut self, slate: PostSlate, now_ns: u64) -> Result<String, String> {
+        self.purge(now_ns);
+        let (checked, accepted) = self.check_post(&slate, Route::Https, now_ns).inspect_err(|_| {
+            self.counters.refused += 1;
+        })?;
+        let rate = self.http_rate.get_or_insert_with(BTreeMap::new);
+        rate.retain(|_, (start, _)| now_ns.saturating_sub(*start) < HOUR_NS);
+        rate.entry(checked.sender.text.clone()).or_insert((now_ns, 0)).1 += 1;
+        Ok(self.take(slate, checked, accepted, Principal::anonymous(), now_ns))
     }
 
     pub fn post(&mut self, slate: PostSlate, poster: Principal, now_ns: u64) -> Result<String, String> {
         self.purge(now_ns);
-        let result = self.try_post(slate, poster, now_ns);
-        if result.is_err() {
+        let (checked, accepted) = self.check_post(&slate, Route::Poster, now_ns).inspect_err(|_| {
             self.counters.refused += 1;
-        }
-        result
+        })?;
+        Ok(self.take(slate, checked, accepted, poster, now_ns))
     }
 
-    fn try_post(&mut self, slate: PostSlate, poster: Principal, now_ns: u64) -> Result<String, String> {
-        if slate.str.len() > MAX_STR {
-            return Err("Message too large.".into());
-        }
-        let sender = decode_key(&slate.from)?;
-        decode_key(&slate.to)?;
-        if !signed_by(&sender, &slate.str, &slate.signature) {
-            return Err("Error postslate signature.".into());
-        }
+    /// Stores a post `check_post` accepted, and returns its id.
+    fn take(
+        &mut self,
+        slate: PostSlate,
+        checked: CheckedSlate,
+        accepted: Accepted,
+        poster: Principal,
+        now_ns: u64,
+    ) -> String {
+        let local = match accepted {
+            Accepted::Duplicate(id) => {
+                self.counters_extra.get_or_insert_with(CountersExtra::default).duplicates += 1;
+                return id_text(id);
+            }
+            Accepted::New { local } => local,
+        };
         let digest = post_digest(&slate);
-        if let Some(&(id, _)) = self.seen.as_ref().and_then(|seen| seen.get(&digest)) {
-            self.counters_extra.get_or_insert_with(CountersExtra::default).duplicates += 1;
-            return Ok(id_text(id));
-        }
-        let (dest, relay) = destination(&slate.str)?;
-        let queue = dest.text;
-        let local = self.local_domains.is_empty() || self.local_domains.contains(&relay);
-        if !local && relay.starts_with(':') {
-            return Err("Error parsing message string.".into());
-        }
-        let ids = self.queues.get(&queue);
-        let pending = ids.map_or(0, BTreeSet::len);
-        if pending >= MAX_PENDING_PER_QUEUE {
-            return Err("Mailbox full.".into());
-        }
-        let from_sender = ids
-            .into_iter()
-            .flatten()
-            .filter(|id| self.messages.get(id).is_some_and(|m| m.sender == sender.text))
-            .count();
-        if from_sender >= MAX_PENDING_PER_SENDER_AND_QUEUE {
-            return Err("Too many pending messages from this sender.".into());
-        }
-        if self.messages.len() >= MAX_MESSAGES {
-            return Err("Store full.".into());
-        }
+        let CheckedSlate { sender, queue, relay } = checked;
         self.next_id += 1;
         let id = self.next_id;
         self.messages.insert(
@@ -390,7 +487,7 @@ impl State {
         }
         self.seen.get_or_insert_with(BTreeMap::new).insert(digest, (id, now_ns));
         self.counters.posted += 1;
-        Ok(id_text(id))
+        id_text(id)
     }
 
     fn signed_key(&self, auth: &SignedPull, now_ns: u64) -> Result<Key, String> {
@@ -416,10 +513,7 @@ impl State {
 
     pub fn made_signed(&mut self, made: &SignedMade, now_ns: u64) -> Result<(), String> {
         self.purge(now_ns);
-        let key = decode_key(&made.address)?;
-        if !signed_by(&key, &made.epicboxmsgid, &made.signature) {
-            return Err("InvalidSignature".into());
-        }
+        let key = check_made(made)?;
         let id = id_parse(&made.epicboxmsgid).ok_or("Unknown message id.")?;
         // Acknowledging something already gone is not an error: deliveries can repeat.
         if self.messages.get(&id).is_some_and(|m| m.queue == key.text) {
@@ -430,11 +524,7 @@ impl State {
     }
 
     pub fn claim(&mut self, address: &str, signature: &str, owner: Principal) -> Result<(), String> {
-        let key = decode_key(address)?;
-        let text = format!("{CLAIM_PREFIX}{}", owner.to_text());
-        if !signed_by(&key, &text, signature) {
-            return Err("InvalidSignature".into());
-        }
+        let key = check_claim(address, signature, &owner)?;
         self.owners.insert(key.text, owner);
         Ok(())
     }
@@ -843,6 +933,51 @@ mod tests {
             post(&mut s, &alice, &address(&bob), T0).unwrap();
         }
         assert!(post(&mut s, &alice, &address(&bob), T0).is_err());
+    }
+
+    #[test]
+    fn check_post_changes_nothing_and_agrees_with_post() {
+        let (alice, bob, eve) = (signing(1), signing(2), signing(3));
+        let mut s = State::default();
+        let str = message(&address(&bob));
+        let good = PostSlate { from: address(&alice), to: address(&bob), signature: sign(&alice, &str), str };
+        let forged = PostSlate { signature: sign(&eve, &good.str), ..good.clone() };
+        let big = PostSlate { str: "x".repeat(MAX_STR + 1), ..good.clone() };
+        assert_eq!(check_slate(&forged).unwrap_err(), "Error postslate signature.");
+        assert_eq!(check_slate(&big).unwrap_err(), "Message too large.");
+        let checked = check_slate(&good).unwrap();
+        assert_eq!(checked.queue, decode_key(&address(&bob)).unwrap().text);
+        assert_eq!(checked.sender.text, decode_key(&address(&alice)).unwrap().text);
+        let before = candid::encode_one(&s).unwrap();
+        assert_eq!(s.check_post(&good, Route::Poster, T0).unwrap().1, Accepted::New { local: true });
+        assert!(s.check_post(&forged, Route::Https, T0).is_err());
+        assert_eq!(candid::encode_one(&s).unwrap(), before);
+        let id = s.post(good.clone(), Principal::anonymous(), T0).unwrap();
+        assert_eq!(s.check_post(&good, Route::Poster, T0).unwrap().1, Accepted::Duplicate(id_parse(&id).unwrap()));
+        for _ in 1..MAX_PENDING_PER_SENDER_AND_QUEUE {
+            post(&mut s, &alice, &address(&bob), T0).unwrap();
+        }
+        let next = message(&address(&bob));
+        let next = PostSlate { signature: sign(&alice, &next), str: next, ..good.clone() };
+        let refused = s.check_post(&next, Route::Poster, T0).unwrap_err();
+        assert_eq!(s.post(next.clone(), Principal::anonymous(), T0).unwrap_err(), refused);
+        // Expired messages no longer count, though only an update's purge removes them.
+        assert!(s.check_post(&next, Route::Poster, T0 + TTL_NS).is_ok());
+    }
+
+    #[test]
+    fn posts_another_key_did_not_sign_do_not_use_up_its_https_allowance() {
+        let (alice, bob, eve) = (signing(1), signing(2), signing(3));
+        let mut s = State::default();
+        let str = message(&address(&bob));
+        let forged = PostSlate { from: address(&alice), to: address(&bob), signature: sign(&eve, &str), str };
+        for _ in 0..crate::http::HTTP_POSTS_PER_HOUR + 5 {
+            assert!(s.post_http(forged.clone(), T0).is_err());
+        }
+        let str = message(&address(&bob));
+        let real = PostSlate { from: address(&alice), to: address(&bob), signature: sign(&alice, &str), str };
+        s.post_http(real, T0).unwrap();
+        assert_eq!(s.http_posts(&decode_key(&address(&alice)).unwrap().text, T0), 1);
     }
 
     /// A message epic-wallet's own code signed and encrypted (LEPIC conformance vector), so the
