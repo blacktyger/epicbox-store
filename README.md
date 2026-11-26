@@ -29,6 +29,8 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
   - at most 200 pending per mailbox, and 20 per sender per mailbox;
   - a post that arrives twice is kept once;
   - posts over HTTPS are limited per sender key, and only reach this store's own domains;
+  - the store holds at most 1 GiB of `str`, messages and forwards together (`set_max_bytes`);
+    past that a post is refused with `Relay storage is full; try again later.`;
   - replies stop at 1.5 MiB; the client pulls again for the rest.
 - **Ingress filter:** `canister_inspect_message` runs the same checks as the methods and refuses
   a bad call before the canister pays for it.
@@ -40,9 +42,11 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
   - for owners: `post`, `claim`, `pull_owned`, `made_owned`;
   - for wallets with signatures: `pull`, `pull_many`, `made`;
   - for front-ends: `pull_outbound`, `outbound_done`, and `changes_since` (which mailboxes got mail);
+  - the front-end API (`fe_*`, below);
   - for operators (and controllers): `add_poster`, `add_local_domain`, and `remove_poster` for the posters that operator added;
-  - for controllers only: `remove_poster` for any poster, `set_local_domains`, `set_operators`;
-  - `stats`.
+  - for controllers only: `remove_poster` for any poster, `set_local_domains`, `set_operators`,
+    `set_frontends`, `set_max_bytes`;
+  - `stats`, `version` (canister, epicmail-core and front-end API versions), `frontends`.
 
   `post` is open to approved front-ends and canisters (`posters`).
 - **HTTPS**, `epicbox-https/0.1`, on the raw gateway domain:
@@ -56,6 +60,47 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
   | `GET /stats` | counters |
 
   Reads are not certified; every message carries its sender's signature, which the client checks.
+
+### Front-end API
+
+Epicmail's `IcpStore` keeps its mailboxes here through the `fe_*` methods (api_version 1, types
+as in epicmail `docs/icp-frontend.did`). Only the principals in `frontends` may call them;
+anyone else gets `Unauthorized.`, at ingress for updates and inside the method for queries.
+The front-end has checked the wallet's frame and does the routing; the canister checks every
+signature again with the rules in `epicmail-core`.
+
+| Method | Purpose |
+|---|---|
+| `fe_put` | store a message: `Stored`, `Duplicate`, `QueueFull`, `SenderCapped`, `Cancelled`, `NotParticipant` or `Refused` with the core's refusal text |
+| `fe_put_forward` | queue a `PostSlate` or `CancelTx` frame for another relay, once per peer and frame |
+| `fe_snapshot`, `fe_changes` | the waiting messages without bodies, then the change log from that `seq`; `Gap` when the log no longer reaches back |
+| `fe_fetch` | bodies by id |
+| `fe_ack` | remove messages, with the other waiting messages of the same transaction in that mailbox |
+| `fe_forward_peers_due`, `fe_forwards_due`, `fe_forward_results` | forward delivery: who is due, what to send, how it went |
+| `fe_tx_info`, `fe_cancel`, `fe_pending_cancels`, `fe_ack_cancel` | transaction links and cancellation; `fe_cancel` removes the messages, writes the tombstone and queues the forwards in one call |
+| `fe_use_challenge` | marks a `/v1` proof used, once |
+| `fe_stats`, `fe_unanswered` | counts for monitoring |
+
+Caps are the canister's own: 200 per mailbox, 20 per sender per mailbox, 50,000 messages, 7 days,
+and the byte cap. Messages posted through the older methods show in the same snapshot and change
+log. See `docs/STORAGE.md`.
+
+### Cycles
+
+Measured under PocketIC (application subnet, 13 nodes) at commit 228f52b. Each figure includes
+the ingress fee for the argument.
+
+| Call | Cycles |
+|---|---|
+| `fe_put`, local, 3 KiB | 27.5 M |
+| `fe_ack`, one id | 9.7 M |
+| `fe_cancel`, two mailboxes, one forward | 30.0 M |
+| `post`, 2 KiB | 25.5 M |
+
+Idle, with no calls, an empty store burns 178 M cycles an hour (4.3 B a day): the hourly sweep
+and the storage of 192 MB of memory. Each stable map takes an 8 MiB bucket even when empty, and
+the front-end API adds 13 of them. Before the API (a40b210) the figure was 2.4 B a day for
+81 MB; with the one-minute sweep of 838a33d it was 27 B a day.
 
 ## Build it yourself
 
@@ -92,14 +137,19 @@ cargo test
 ```
 
 `pocketic/` holds an upgrade test from the heap version (ad7d370) to this one, in its own crate.
-It needs the [PocketIC server](https://github.com/dfinity/pocketic/releases) 16.1.0 and both
-modules:
+`pocketic/tests/frontend.rs` tests each front-end method, the upgrade from the stable-memory
+version (9d9f796), and prints the cycle figures above. It needs the
+[PocketIC server](https://github.com/dfinity/pocketic/releases) 16.1.0 and the modules:
 
 ```sh
 cd pocketic
 POCKET_IC_BIN=/path/to/pocket-ic EPICBOX_OLD_WASM=/path/to/ad7d370.wasm \
   EPICBOX_NEW_WASM=../target/wasm32-unknown-unknown/release/epicbox_store.wasm \
-  cargo test --release -- --nocapture
+  cargo test --release --test upgrade -- --nocapture
+POCKET_IC_BIN=/path/to/pocket-ic EPICBOX_STABLE_WASM=/path/to/9d9f796.wasm \
+  EPICBOX_NEW_WASM=../target/wasm32-unknown-unknown/release/epicbox_store.wasm \
+  EPICBOX_IDLE_WASMS=a40b210=/path/to/a40b210.wasm \
+  cargo test --test frontend -- --nocapture
 ```
 
 The tests include a message signed and encrypted by epic-wallet's own code, and the Epicbox address

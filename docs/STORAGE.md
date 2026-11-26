@@ -20,11 +20,26 @@ One `MemoryManager` over the canister's stable memory hands out these virtual me
 | 6 | `SEEN` | hex digest → (id, at ns) | dedupe of repeated posts |
 | 7 | `HTTP_RATE` | sender key → (window start ns, posts) | the hourly HTTPS post limit |
 | 8 | `CHANGES` | `u64` seq → `Stamp` (at ns, queue) | change log for `changes_since` |
-| 9 | `TOMBSTONES` | reserved | txid → participants, receiver, acknowledged, expiry |
-| 10 | `TXLINKS` | reserved | txid → participant keys and remote endpoints |
+| 9 | `TOMBSTONES` | txid → `TombstoneRecord` | cancelled transactions: participants, receiver, acknowledged, peers told |
+| 10 | `TXLINKS` | txid → `TxLinkRecord` | participant keys, remote endpoints, the round trip, expiry |
+| 11 | `FE_LOG` | `u64` seq → `ChangeRecord` | front-end change log: puts and removals by every writer |
+| 12 | `DEDUPE` | SHA-256 → id | waiting messages by queue, sender key, `str` and signature |
+| 13 | `SENDER_COUNTS` | `"<queue> <sender>"` → `u64` | waiting messages per sender per mailbox |
+| 14 | `TXID_INDEX` | `"<txid> <queue> <id>"` | waiting messages of each transaction |
+| 15 | `PENDING_CANCELS` | `"<receiver> <created> <txid>"` | tombstones the receiver has not acknowledged |
+| 16 | `UNANSWERED` | `"<first slate ns> <txid>"` | transactions with no slate from the other party yet |
+| 17 | `USED_CHALLENGES` | proof key → expiry ns | `/v1` proofs used once (`fe_use_challenge`) |
+| 18 | `FORWARD_DEDUPE` | SHA-256 of peer and frame → id | forwards waiting, kept once |
+| 19 | `FORWARD_PEERS` | `"<peer> <id>"` → (next attempt ns, expires ns) | each peer's forwards in order |
+| 20 | `FORWARD_PEER_COUNTS` | peer → `u64` | forwards waiting per peer |
+| 21 | `EXPIRIES` | `"<t\|l\|c><expires ns> <key>"` | when tombstones, links and used proofs expire |
 
-Ids 9 and 10 are reserved for the mailbox design in epicmail `docs/icp-mailbox.md` §7 and have
-no code yet. New maps take the next free id. An id is never reused for a different map.
+Ids 9 to 21 came with the front-end API (api_version 1, epicmail `docs/icp-mailbox.md` §7). Ids
+12 to 21 are indexes over the messages, forwards and transactions: they hold nothing the other
+maps do not, and `State::open` builds them when `MetaV1.indexes` is unset, which is the case
+the first time a store from before api_version 1 is opened. Numbers in keys are 20-digit
+zero-padded decimals, so text order is number order. New maps take the next free id. An id is
+never reused for a different map.
 
 `MESSAGES` and `FORWARDS` share one id space (`next_id`), so ids stay `icp<n>` and the ids that
 `pull_outbound` and `outbound_done` use keep their meaning.
@@ -40,10 +55,15 @@ Every record is a Candid variant with one case per version: `MetaRecord::V1(Meta
   the newest.
 
 `MessageV1`: `queue`, `sender`, `from`, `to`, `str`, `signature`, `posted_ns`, `expires_ns`,
-`poster`, and the optional `txid`, `txidsig`, `remote_endpoint` (unset for now).
+`poster`, and the optional `txid`, `txidsig`, `remote_endpoint` (set by `fe_put`).
 
 `ForwardV1`: `peer` (`domain:port`), `kind` (`PostSlate` or `CancelTx`), `frame` (the JSON sent
-to the peer), `txid`, `attempts`, `next_at_ns`, `created_ns`, `expires_ns`, `poster`.
+to the peer), `txid`, `attempts`, `next_at_ns`, `created_ns`, `expires_ns`, `poster`, and the
+optional `last_error`.
+
+`MetaV1` gained the optional `frontends`, `max_bytes`, `fe_seq` and `indexes`.
+
+`TombstoneRecord`, `TxLinkRecord` and `ChangeRecord` are versioned the same way.
 
 The keys `QueueKey` and `Stamp` have their own byte encoding: 8 bytes of big-endian `u64`, then
 the UTF-8 text. ic-stable-structures 0.7.2 cannot store tuples that hold a `String`.
@@ -81,6 +101,20 @@ after `cursor` it returns the current `seq`. A front-end starts at 0, asks again
 returned cursor moves, and pulls the named mailboxes. Entries leave the log after the 7-day
 retention, the same as the messages they announced.
 
+## The front-end change log
+
+`FE_LOG` is what `fe_snapshot` and `fe_changes` serve. Every writer, old methods and `fe_*`
+alike, puts and removes messages through one path in `store.rs` (`insert_message`,
+`remove_message`), which keeps the indexes and this log in step. Each put adds
+`Put(MsgMeta)`; each removal (acknowledged, cancelled, swept) adds `Removed {queue, ids}`.
+Forwards are not logged.
+
+`fe_snapshot(after, limit)` pages the waiting messages in id order with the `fe_seq` of the
+moment it was read; an empty store answers `{msgs = [], seq = 0, done = true}`. A front-end then
+follows `fe_changes(seq)`. The log keeps 7 days and at most 200,000 entries; a cursor older than
+the first entry kept gets `Gap`, and the front-end takes a new snapshot. `CHANGES` and
+`changes_since` are unchanged.
+
 ## Retention and the sweep
 
 A timer runs every hour and removes, in batches of 500:
@@ -90,7 +124,12 @@ A timer runs every hour and removes, in batches of 500:
   `counters.expired`;
 - change-log entries past 7 days;
 - dedupe digests past 7 days and HTTPS rate windows over an hour old, with a rolling cursor
-  so each tick reads only one batch.
+  so each tick reads only one batch;
+- `FE_LOG` entries past 7 days, and the tombstones, transaction links and used proofs that
+  `EXPIRIES` names as due.
+
+There is no other timer: the front-end maps are pruned by this sweep and by the calls that write
+them.
 
 Reads skip expired messages that the sweep has not reached yet. The timer calls the canister
 itself, so the canister must be stopped while the code changes; `icp canister install --mode upgrade` stops and restarts it.
