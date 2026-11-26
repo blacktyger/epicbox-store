@@ -84,6 +84,10 @@ pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns:
             bound(MAX_LIST_ARG)?;
             gate(frontend)
         }
+        "caller_counts" => {
+            bound(MAX_SMALL_ARG)?;
+            gate(caller.controller || frontend)
+        }
         "set_frontends" | "set_max_bytes" => {
             bound(MAX_LIST_ARG)?;
             gate(caller.controller)

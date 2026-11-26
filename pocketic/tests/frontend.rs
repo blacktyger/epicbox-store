@@ -418,6 +418,14 @@ fn version_and_setup() {
     assert_eq!(r.unwrap_err(), "Unauthorized.");
     let r: FeChanges = s.query(stranger, "fe_changes", Encode!(&0u64).unwrap());
     assert_eq!(r, FeChanges::Err("Unauthorized.".into()));
+    // Update calls per caller: the controller's set_frontends and set_max_bytes. Calls refused
+    // at ingress never ran.
+    let counts: Vec<(Principal, u64, u64)> = s.query(s.controller, "caller_counts", Encode!().unwrap());
+    assert_eq!(counts.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), vec![(s.controller, 2)]);
+    assert!(counts[0].2 > 0 && counts[0].2 <= s.now_ns());
+    let seen_by_front: Vec<(Principal, u64, u64)> = s.query(s.front, "caller_counts", Encode!().unwrap());
+    assert_eq!(seen_by_front, counts);
+    assert!(s.pic.query_call(s.id, stranger, "caller_counts", Encode!().unwrap()).is_err());
 }
 
 #[test]
@@ -575,6 +583,8 @@ fn upgrade_from_the_stable_version_keeps_everything() {
     s.pic.stop_canister(s.id, Some(s.controller)).unwrap();
     s.pic.upgrade_canister(s.id, wasm("EPICBOX_NEW_WASM"), Encode!().unwrap(), Some(s.controller)).unwrap();
     s.pic.start_canister(s.id, Some(s.controller)).unwrap();
+    let counts: Vec<(Principal, u64, u64)> = s.query(s.controller, "caller_counts", Encode!().unwrap());
+    assert!(counts.is_empty(), "the call counts start again at the upgrade");
 
     // The old API answers as before.
     assert_eq!(s.stats(), stats);

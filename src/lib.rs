@@ -9,6 +9,7 @@
 //! the key in `from`; the queue is the key in `str.destination.public_key`; messages wait until
 //! `Made` or 7 days.
 
+pub mod callers;
 pub mod frontend;
 pub mod http;
 mod index;
@@ -49,6 +50,7 @@ fn pull_outbound(limit: u32) -> Result<Vec<Outbound>, String> {
 /// What a front-end delivered and what failed. Returns (removed, dropped after too many tries).
 #[ic_cdk::update]
 fn outbound_done(delivered: Vec<String>, failed: Vec<ForwardFailure>) -> Result<(u32, u32), String> {
+    count_call();
     require_poster()?;
     Ok(with_state_mut(|s| s.outbound_done(&delivered, &failed, now_ns())))
 }
@@ -56,6 +58,7 @@ fn outbound_done(delivered: Vec<String>, failed: Vec<ForwardFailure>) -> Result<
 /// The `domain:port` names this store answers for; everything else is forwarded.
 #[ic_cdk::update]
 fn set_local_domains(domains: Vec<String>) -> Result<(), String> {
+    count_call();
     require_controller()?;
     with_state_mut(|s| s.set_local_domains(&domains));
     Ok(())
@@ -65,6 +68,13 @@ thread_local! {
     /// Set once, by `init` or `post_upgrade`: a second `State::open` over the same memory would
     /// lay a second memory manager over the first.
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// Update calls per caller since the last install or upgrade (`callers.rs`).
+    static CALLERS: RefCell<callers::Callers> = RefCell::new(callers::Callers::default());
+}
+
+/// Counts an update call against its caller: heap only. Every `#[update]` starts with it.
+fn count_call() {
+    CALLERS.with(|c| c.borrow_mut().record(caller(), now_ns()));
 }
 
 fn with_state<R>(f: impl FnOnce(&State) -> R) -> R {
@@ -107,6 +117,7 @@ fn require_operator() -> Result<(), String> {
 /// Posts a message. Callers: front-ends and canisters on the poster list, or a controller.
 #[ic_cdk::update]
 fn post(slate: PostSlate) -> Result<String, String> {
+    count_call();
     let who = caller();
     let allowed = ic_cdk::api::is_controller(&who) || with_state(|s| s.is_poster(&who));
     if !allowed {
@@ -135,6 +146,7 @@ fn pull_many(auths: Vec<SignedPull>, limit: u32) -> Vec<Result<Vec<Delivery>, St
 /// Acknowledges a message with the address key's signature over its id, as `Made` does.
 #[ic_cdk::update]
 fn made(made: SignedMade) -> Result<(), String> {
+    count_call();
     with_state_mut(|s| s.made_signed(&made, now_ns()))
 }
 
@@ -142,6 +154,7 @@ fn made(made: SignedMade) -> Result<(), String> {
 /// `epicbox-icp claim <principal>`. The owner may then pull and acknowledge without signing.
 #[ic_cdk::update]
 fn claim(address: String, signature: String) -> Result<(), String> {
+    count_call();
     let who = caller();
     with_state_mut(|s| s.claim(&address, &signature, who))
 }
@@ -154,6 +167,7 @@ fn pull_owned(req: OwnerPull) -> Result<Vec<Delivery>, String> {
 
 #[ic_cdk::update]
 fn made_owned(address: String, ids: Vec<String>) -> Result<u32, String> {
+    count_call();
     let who = caller();
     with_state_mut(|s| s.made_owned(&address, &ids, who, now_ns()))
 }
@@ -205,12 +219,14 @@ fn http_request(req: HttpRequest) -> HttpResponse {
 
 #[ic_cdk::update]
 fn http_request_update(req: HttpRequest) -> HttpResponse {
+    count_call();
     let r = http::Request { method: &req.method, url: &req.url, body: &req.body };
     respond(with_state_mut(|s| http::update(s, &r, now_ns())))
 }
 
 #[ic_cdk::update]
 fn add_poster(p: Principal) -> Result<(), String> {
+    count_call();
     require_operator()?;
     let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
     with_state_mut(|s| s.add_poster(p, &who, controller));
@@ -220,6 +236,7 @@ fn add_poster(p: Principal) -> Result<(), String> {
 /// A controller removes any poster; an operator only the posters it added.
 #[ic_cdk::update]
 fn remove_poster(p: Principal) -> Result<(), String> {
+    count_call();
     let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
     with_state_mut(|s| s.remove_poster(&p, &who, controller))
 }
@@ -233,6 +250,7 @@ fn posters() -> Vec<Principal> {
 /// (`set_local_domains`) stays with the controllers.
 #[ic_cdk::update]
 fn add_local_domain(domain: String) -> Result<String, String> {
+    count_call();
     require_operator()?;
     Ok(with_state_mut(|s| s.add_local_domain(&domain)))
 }
@@ -240,6 +258,7 @@ fn add_local_domain(domain: String) -> Result<String, String> {
 /// Replaces the operator list. Controllers only.
 #[ic_cdk::update]
 fn set_operators(operators: Vec<Principal>) -> Result<(), String> {
+    count_call();
     require_controller()?;
     with_state_mut(|s| s.set_operators(operators.into_iter().collect()));
     Ok(())
@@ -308,6 +327,7 @@ fn version() -> frontend::Version {
 /// Replaces the principals that may call the `fe_*` methods. Controllers only.
 #[ic_cdk::update]
 fn set_frontends(frontends: Vec<Principal>) -> Result<(), String> {
+    count_call();
     require_controller()?;
     with_state_mut(|s| s.set_frontends(&frontends));
     Ok(())
@@ -318,9 +338,21 @@ fn frontends() -> Vec<Principal> {
     with_state(|s| s.frontends())
 }
 
+/// Update calls per caller since the last install or upgrade: (caller, calls, last call ns).
+/// Controllers and front-ends only.
+#[ic_cdk::query]
+fn caller_counts() -> Vec<(Principal, u64, u64)> {
+    let who = caller();
+    if !ic_cdk::api::is_controller(&who) && !with_state(|s| s.is_frontend(&who)) {
+        ic_cdk::trap("Unauthorized.");
+    }
+    CALLERS.with(|c| c.borrow().list())
+}
+
 /// The most bytes of `str` the store holds, messages and forwards together. Controllers only.
 #[ic_cdk::update]
 fn set_max_bytes(max_bytes: u64) -> Result<(), String> {
+    count_call();
     require_controller()?;
     with_state_mut(|s| s.set_max_bytes(max_bytes));
     Ok(())
@@ -334,12 +366,14 @@ fn require_frontend() -> Result<(), String> {
 
 #[ic_cdk::update]
 fn fe_put(put: FePut) -> Result<FePutResult, String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_put(put, caller(), now_ns()))
 }
 
 #[ic_cdk::update]
 fn fe_put_forward(forward: FeForward) -> Result<bool, String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_put_forward(forward, caller(), now_ns()))
 }
@@ -366,6 +400,7 @@ fn fe_fetch(ids: Vec<u64>) -> Result<Vec<FeMessage>, String> {
 
 #[ic_cdk::update]
 fn fe_ack(acks: Vec<QueueIds>) -> Result<u64, String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_ack(&acks, now_ns()))
 }
@@ -384,6 +419,7 @@ fn fe_forwards_due(peer: String, limit: u32) -> Result<Vec<ForwardRow>, String> 
 
 #[ic_cdk::update]
 fn fe_forward_results(results: Vec<ForwardResult>) -> Result<(), String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_forward_results(&results))
 }
@@ -396,6 +432,7 @@ fn fe_tx_info(txid: String) -> Result<TxInfo, String> {
 
 #[ic_cdk::update]
 fn fe_cancel(cancel: FeCancel) -> Result<CancelWrite, String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_cancel(&cancel, caller(), now_ns()))
 }
@@ -408,6 +445,7 @@ fn fe_pending_cancels(receiver: String) -> Result<Vec<String>, String> {
 
 #[ic_cdk::update]
 fn fe_ack_cancel(receiver: String, txid: String) -> Result<(), String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_ack_cancel(&receiver, &txid));
     Ok(())
@@ -415,6 +453,7 @@ fn fe_ack_cancel(receiver: String, txid: String) -> Result<(), String> {
 
 #[ic_cdk::update]
 fn fe_use_challenge(key: String, expires_ns: u64) -> Result<bool, String> {
+    count_call();
     require_frontend()?;
     with_state_mut(|s| s.fe_use_challenge(&key, expires_ns, now_ns()))
 }

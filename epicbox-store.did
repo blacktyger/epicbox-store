@@ -182,6 +182,7 @@ service : {
   // Controllers only. Replaces the principals that may call the fe_* methods.
   set_frontends : (vec principal) -> (variant { Ok; Err : text });
   frontends : () -> (vec principal) query;
+  caller_counts : () -> (vec record { principal; nat64; nat64 }) query;
 
   fe_put : (FePut) -> (variant { Ok : FePutResult; Err : text });
   fe_put_forward : (FeForward) -> (variant { Ok : bool; Err : text });
