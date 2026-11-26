@@ -11,16 +11,22 @@
 
 pub mod http;
 pub mod inspect;
+pub mod layout;
 pub mod store;
 
 use std::cell::RefCell;
+use std::time::Duration;
 
 use candid::Principal;
-use store::{Delivery, ForwardFailure, Outbound, OwnerPull, PostSlate, SignedMade, SignedPull, State, StatsView};
+use ic_stable_structures::DefaultMemoryImpl;
+use store::{
+    Delivery, ForwardFailure, LegacyState, Outbound, OwnerPull, PostSlate, REPLY_BYTES, SignedMade, SignedPull, State,
+    StatsView,
+};
 
 fn require_poster() -> Result<(), String> {
     let who = caller();
-    if ic_cdk::api::is_controller(&who) || STATE.with(|s| s.borrow().posters.contains(&who)) {
+    if ic_cdk::api::is_controller(&who) || with_state(|s| s.is_poster(&who)) {
         Ok(())
     } else {
         Err("Unauthorized.".into())
@@ -31,34 +37,44 @@ fn require_poster() -> Result<(), String> {
 #[ic_cdk::query]
 fn pull_outbound(limit: u32) -> Result<Vec<Outbound>, String> {
     require_poster()?;
-    Ok(STATE.with(|s| s.borrow().pull_outbound(limit, now_ns())))
+    Ok(with_state(|s| s.pull_outbound(limit, now_ns())))
 }
 
 /// What a front-end delivered and what failed. Returns (removed, dropped after too many tries).
 #[ic_cdk::update]
 fn outbound_done(delivered: Vec<String>, failed: Vec<ForwardFailure>) -> Result<(u32, u32), String> {
     require_poster()?;
-    Ok(STATE.with(|s| s.borrow_mut().outbound_done(&delivered, &failed, now_ns())))
+    Ok(with_state_mut(|s| s.outbound_done(&delivered, &failed, now_ns())))
 }
 
 /// The `domain:port` names this store answers for; everything else is forwarded.
 #[ic_cdk::update]
 fn set_local_domains(domains: Vec<String>) -> Result<(), String> {
     require_controller()?;
-    STATE.with(|s| {
-        s.borrow_mut().local_domains = domains
-            .iter()
-            .map(|d| match d.rsplit_once(':') {
-                Some((host, port)) => store::relay_name(host, port.parse().ok()),
-                None => store::relay_name(d, None),
-            })
-            .collect();
-    });
+    with_state_mut(|s| s.set_local_domains(&domains));
     Ok(())
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
+    /// Set once, by `init` or `post_upgrade`: a second `State::open` over the same memory would
+    /// lay a second memory manager over the first.
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn with_state<R>(f: impl FnOnce(&State) -> R) -> R {
+    STATE.with(|s| f(s.borrow().as_ref().expect("state opened in init or post_upgrade")))
+}
+
+fn with_state_mut<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|s| f(s.borrow_mut().as_mut().expect("state opened in init or post_upgrade")))
+}
+
+/// How often the timer sweeps, and how many entries of each kind one sweep removes at most.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+const SWEEP_BATCH: usize = 500;
+
+fn start_sweeping() {
+    ic_cdk_timers::set_timer_interval(SWEEP_EVERY, || async { with_state_mut(|s| s.sweep(now_ns(), SWEEP_BATCH)) });
 }
 
 fn now_ns() -> u64 {
@@ -77,45 +93,41 @@ fn require_controller() -> Result<(), String> {
 fn require_operator() -> Result<(), String> {
     let who = caller();
     let controller = ic_cdk::api::is_controller(&who);
-    if STATE.with(|s| s.borrow().may_operate(&who, controller)) {
-        Ok(())
-    } else {
-        Err("controllers or operators only".into())
-    }
+    if with_state(|s| s.may_operate(&who, controller)) { Ok(()) } else { Err("controllers or operators only".into()) }
 }
 
 /// Posts a message. Callers: front-ends and canisters on the poster list, or a controller.
 #[ic_cdk::update]
 fn post(slate: PostSlate) -> Result<String, String> {
     let who = caller();
-    let allowed = ic_cdk::api::is_controller(&who) || STATE.with(|s| s.borrow().posters.contains(&who));
+    let allowed = ic_cdk::api::is_controller(&who) || with_state(|s| s.is_poster(&who));
     if !allowed {
         return Err("Unauthorized poster.".into());
     }
-    STATE.with(|s| s.borrow_mut().post(slate, who, now_ns()))
+    with_state_mut(|s| s.post(slate, who, now_ns()))
 }
 
 /// The oldest pending message for an address, for a wallet that signed a fresh challenge
 /// (`eicp-<unix seconds>-<random>`, at most 20 minutes old).
 #[ic_cdk::query]
 fn pull(auth: SignedPull) -> Result<Option<Delivery>, String> {
-    STATE.with(|s| s.borrow().pull_signed(&auth, now_ns()))
+    with_state(|s| s.pull_signed(&auth, now_ns()))
 }
 
 /// Up to `limit` pending messages for each of several addresses at once, each with its own
 /// signature: the one-connection-per-mailbox limit of the websocket protocol does not apply here.
 #[ic_cdk::query]
 fn pull_many(auths: Vec<SignedPull>, limit: u32) -> Vec<Result<Vec<Delivery>, String>> {
-    STATE.with(|s| {
-        let s = s.borrow();
-        auths.iter().take(64).map(|a| s.pull_many_signed(a, limit, now_ns())).collect()
+    with_state(|s| {
+        let mut budget = REPLY_BYTES;
+        auths.iter().take(64).map(|a| s.pull_many_signed(a, limit, now_ns(), &mut budget)).collect()
     })
 }
 
 /// Acknowledges a message with the address key's signature over its id, as `Made` does.
 #[ic_cdk::update]
 fn made(made: SignedMade) -> Result<(), String> {
-    STATE.with(|s| s.borrow_mut().made_signed(&made, now_ns()))
+    with_state_mut(|s| s.made_signed(&made, now_ns()))
 }
 
 /// Binds an address to the calling principal, proven by the address key's signature over
@@ -123,24 +135,24 @@ fn made(made: SignedMade) -> Result<(), String> {
 #[ic_cdk::update]
 fn claim(address: String, signature: String) -> Result<(), String> {
     let who = caller();
-    STATE.with(|s| s.borrow_mut().claim(&address, &signature, who))
+    with_state_mut(|s| s.claim(&address, &signature, who))
 }
 
 #[ic_cdk::query]
 fn pull_owned(req: OwnerPull) -> Result<Vec<Delivery>, String> {
     let who = caller();
-    STATE.with(|s| s.borrow().pull_owned(&req, who, now_ns()))
+    with_state(|s| s.pull_owned(&req, who, now_ns()))
 }
 
 #[ic_cdk::update]
 fn made_owned(address: String, ids: Vec<String>) -> Result<u32, String> {
     let who = caller();
-    STATE.with(|s| s.borrow_mut().made_owned(&address, &ids, who, now_ns()))
+    with_state_mut(|s| s.made_owned(&address, &ids, who, now_ns()))
 }
 
 #[ic_cdk::query]
 fn stats() -> StatsView {
-    STATE.with(|s| s.borrow().stats_view())
+    with_state(|s| s.stats_view())
 }
 
 #[derive(candid::CandidType, serde::Deserialize)]
@@ -174,26 +186,26 @@ fn respond(r: http::Response) -> HttpResponse {
 fn http_request(req: HttpRequest) -> HttpResponse {
     let path = req.url.split('?').next().unwrap_or_default();
     if req.method == "GET" && (path == "/stats" || path == "/stats.json") {
-        let mut v = STATE.with(|s| http::stats(&s.borrow(), now_ns()));
+        let mut v = with_state(|s| http::stats(s, now_ns()));
         v["canister"] = ic_cdk::api::canister_self().to_text().into();
         v["cycles"] = ic_cdk::api::canister_cycle_balance().to_string().into();
         return respond(http::Response { status: 200, body: v.to_string(), upgrade: false });
     }
     let r = http::Request { method: &req.method, url: &req.url, body: &req.body };
-    respond(STATE.with(|s| http::query(&s.borrow(), &r, now_ns())))
+    respond(with_state(|s| http::query(s, &r, now_ns())))
 }
 
 #[ic_cdk::update]
 fn http_request_update(req: HttpRequest) -> HttpResponse {
     let r = http::Request { method: &req.method, url: &req.url, body: &req.body };
-    respond(STATE.with(|s| http::update(&mut s.borrow_mut(), &r, now_ns())))
+    respond(with_state_mut(|s| http::update(s, &r, now_ns())))
 }
 
 #[ic_cdk::update]
 fn add_poster(p: Principal) -> Result<(), String> {
     require_operator()?;
     let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
-    STATE.with(|s| s.borrow_mut().add_poster(p, &who, controller));
+    with_state_mut(|s| s.add_poster(p, &who, controller));
     Ok(())
 }
 
@@ -201,12 +213,12 @@ fn add_poster(p: Principal) -> Result<(), String> {
 #[ic_cdk::update]
 fn remove_poster(p: Principal) -> Result<(), String> {
     let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
-    STATE.with(|s| s.borrow_mut().remove_poster(&p, &who, controller))
+    with_state_mut(|s| s.remove_poster(&p, &who, controller))
 }
 
 #[ic_cdk::query]
 fn posters() -> Vec<Principal> {
-    STATE.with(|s| s.borrow().posters.iter().copied().collect())
+    with_state(|s| s.posters().iter().copied().collect())
 }
 
 /// Adds one domain this store answers for. Controllers or operators; replacing the whole list
@@ -214,20 +226,20 @@ fn posters() -> Vec<Principal> {
 #[ic_cdk::update]
 fn add_local_domain(domain: String) -> Result<String, String> {
     require_operator()?;
-    Ok(STATE.with(|s| s.borrow_mut().add_local_domain(&domain)))
+    Ok(with_state_mut(|s| s.add_local_domain(&domain)))
 }
 
 /// Replaces the operator list. Controllers only.
 #[ic_cdk::update]
 fn set_operators(operators: Vec<Principal>) -> Result<(), String> {
     require_controller()?;
-    STATE.with(|s| s.borrow_mut().operators = Some(operators.into_iter().collect()));
+    with_state_mut(|s| s.set_operators(operators.into_iter().collect()));
     Ok(())
 }
 
 #[ic_cdk::query]
 fn operators() -> Vec<Principal> {
-    STATE.with(|s| s.borrow().operators.iter().flatten().copied().collect())
+    with_state(|s| s.operators().iter().copied().collect())
 }
 
 /// Refuses ingress junk before the canister pays for it (`inspect.rs`).
@@ -235,21 +247,72 @@ fn operators() -> Vec<Principal> {
 fn inspect_message() {
     let caller = inspect::Caller { who: caller(), controller: ic_cdk::api::is_controller(&caller()) };
     let (method, arg) = (ic_cdk::api::msg_method_name(), ic_cdk::api::msg_arg_data());
-    match STATE.with(|s| inspect::inspect(&s.borrow(), &method, &arg, &caller, now_ns())) {
+    match with_state(|s| inspect::inspect(s, &method, &arg, &caller, now_ns())) {
         Ok(()) => ic_cdk::api::accept_message(),
         Err(e) => ic_cdk::trap(format!("Refused: {e}")),
     }
 }
 
-#[ic_cdk::pre_upgrade]
-fn pre_upgrade() {
-    STATE.with(|s| ic_cdk::storage::stable_save((&*s.borrow(),)).expect("save state"));
+/// The queues that got mail after `cursor`, and the cursor to ask from next (docs/STORAGE.md).
+/// Front-ends only: it tells which mailboxes are active, though not what they hold.
+#[ic_cdk::query]
+fn changes_since(cursor: u64) -> Result<(u64, Vec<String>), String> {
+    require_poster()?;
+    Ok(with_state(|s| s.changes_since(cursor)))
 }
 
+#[ic_cdk::init]
+fn init() {
+    STATE.with(|s| *s.borrow_mut() = Some(State::open(DefaultMemoryImpl::default())));
+    start_sweeping();
+}
+
+/// No `pre_upgrade`: the state lives in stable memory. The first upgrade from the heap version
+/// finds its Candid blob (`stable_save` writes "DIDL" first) and moves it into the stable layout.
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
-    let (state,): (State,) = ic_cdk::storage::stable_restore().expect("restore state");
-    STATE.with(|s| *s.borrow_mut() = state);
+    let mut magic = [0u8; 4];
+    if ic_cdk::stable::stable_size() > 0 {
+        ic_cdk::stable::stable_read(0, &mut magic);
+    }
+    let migrated = &magic == b"DIDL";
+    let state = if migrated {
+        let (legacy,): (LegacyState,) = ic_cdk::storage::stable_restore().expect("read the saved state");
+        State::from_legacy(legacy, DefaultMemoryImpl::default())
+    } else {
+        State::open(DefaultMemoryImpl::default())
+    };
+    let held = state.held();
+    STATE.with(|s| *s.borrow_mut() = Some(state));
+    start_sweeping();
+    ic_cdk::println!(
+        "post_upgrade: migrated={migrated} held={held} instructions={}",
+        ic_cdk::api::instruction_counter()
+    );
 }
 
 ic_cdk::export_candid!();
+
+#[cfg(test)]
+mod tests {
+    /// The method names of a Candid service text, in order.
+    fn methods(did: &str) -> Vec<String> {
+        let service = &did[did.find("service").expect("a service")..];
+        service
+            .lines()
+            .filter_map(|l| l.trim().split_once(" : ").map(|(name, _)| name.trim_matches('"').to_string()))
+            .filter(|n| !n.starts_with("//") && !n.contains(' '))
+            .collect()
+    }
+
+    /// `epicbox-store.did` lists the methods the canister exports, no more and no fewer.
+    #[test]
+    fn the_did_file_matches_the_exports() {
+        let exported = super::__export_service();
+        let mut want = methods(&exported);
+        let mut have = methods(include_str!("../epicbox-store.did"));
+        want.sort();
+        have.sort();
+        assert_eq!(have, want, "exported service:\n{exported}");
+    }
+}

@@ -28,7 +28,7 @@ pub struct Caller {
 
 /// Whether an ingress message to `method` with candid argument `arg` may run.
 pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns: u64) -> Result<(), String> {
-    let poster = caller.controller || state.posters.contains(&caller.who);
+    let poster = caller.controller || state.is_poster(&caller.who);
     let operator = state.may_operate(&caller.who, caller.controller);
     let bound = |max: usize| if arg.len() > max { Err(format!("argument over {max} bytes")) } else { Ok(()) };
     let gate = |ok: bool| if ok { Ok(()) } else { Err("Unauthorized.".to_string()) };
@@ -72,7 +72,8 @@ pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns:
         }
         // Queries sent as updates go through consensus at the canister's cost. Front-ends may
         // want that for a certified answer; anyone else should send a query.
-        "pull" | "pull_many" | "pull_owned" | "pull_outbound" | "stats" | "posters" | "operators" | "http_request" => {
+        "pull" | "pull_many" | "pull_owned" | "pull_outbound" | "changes_since" | "stats" | "posters" | "operators"
+        | "http_request" => {
             bound(MAX_LIST_ARG)?;
             gate(poster)
         }
@@ -103,7 +104,7 @@ mod tests {
     fn post_needs_a_poster_and_a_valid_slate() {
         let front = Principal::from_slice(&[9; 10]);
         let mut s = State::default();
-        s.posters.insert(front);
+        s.add_poster(front, &front, true);
         let poster = Caller { who: front, controller: false };
         let stranger = Caller { who: Principal::anonymous(), controller: false };
         let good = Encode!(&slate("00", 1)).unwrap();

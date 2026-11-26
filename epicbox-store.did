@@ -27,6 +27,13 @@ type Outbound = record {
   attempts : nat32;
 };
 type ForwardFailure = record { id : text; error : text };
+type HttpRequest = record { method : text; url : text; headers : vec record { text; text }; body : blob };
+type HttpResponse = record {
+  status_code : nat16;
+  headers : vec record { text; text };
+  body : blob;
+  upgrade : opt bool;
+};
 type StatsView = record {
   messages : nat64;
   queues : nat64;
@@ -57,5 +64,11 @@ service : {
   pull_outbound : (limit : nat32) -> (variant { Ok : vec Outbound; Err : text }) query;
   outbound_done : (delivered : vec text, failed : vec ForwardFailure) -> (variant { Ok : record { nat32; nat32 }; Err : text });
   set_local_domains : (vec text) -> (variant { Ok; Err : text });
-  http_request : (record { method : text; url : text; headers : vec record { text; text }; body : blob }) -> (record { status_code : nat16; headers : vec record { text; text }; body : blob }) query;
+  http_request : (HttpRequest) -> (HttpResponse) query;
+  // The update half of an HTTPS post or acknowledgement: the gateway calls it when
+  // `http_request` answers `upgrade = opt true`.
+  http_request_update : (HttpRequest) -> (HttpResponse);
+  // Front-ends only. The queues that got mail after `cursor`, and the cursor to ask from next;
+  // ask again while the cursor moves. Start from 0.
+  changes_since : (cursor : nat64) -> (variant { Ok : record { nat64; vec text }; Err : text }) query;
 }

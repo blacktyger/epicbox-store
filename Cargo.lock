@@ -370,6 +370,8 @@ dependencies = [
  "bs58",
  "candid",
  "ic-cdk",
+ "ic-cdk-timers",
+ "ic-stable-structures",
  "k256",
  "serde",
  "serde_json",
@@ -486,6 +488,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-cdk-timers"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4607ae7ca6ac2bc99ba485893a355807f14af6a7aa3c493f1109b9401b0562e3"
+dependencies = [
+ "ic-cdk-executor",
+ "ic0",
+ "slotmap",
+]
+
+[[package]]
 name = "ic-error-types"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -494,6 +507,15 @@ dependencies = [
  "serde",
  "strum",
  "strum_macros",
+]
+
+[[package]]
+name = "ic-stable-structures"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ee3372ddc0cf2a747fc26ce2d075a240ed6bfab151e63bc70109e8967f7ce6f"
+dependencies = [
+ "ic_principal",
 ]
 
 [[package]]

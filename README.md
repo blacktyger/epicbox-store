@@ -28,15 +28,18 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
   - messages wait at most 7 days;
   - at most 200 pending per mailbox, and 20 per sender per mailbox;
   - a post that arrives twice is kept once;
-  - posts over HTTPS are limited per sender key.
-- **State** survives upgrades.
+  - posts over HTTPS are limited per sender key, and only reach this store's own domains;
+  - replies stop at 1.5 MiB; the client pulls again for the rest.
+- **Ingress filter:** `canister_inspect_message` runs the same checks as the methods and refuses
+  a bad call before the canister pays for it.
+- **State** lives in stable memory and survives upgrades; see `docs/STORAGE.md`.
 
 ### Interfaces
 
 - **Candid** (`epicbox-store.did`):
   - for owners: `post`, `claim`, `pull_owned`, `made_owned`;
   - for wallets with signatures: `pull`, `pull_many`, `made`;
-  - for front-ends: `pull_outbound`, `outbound_done`;
+  - for front-ends: `pull_outbound`, `outbound_done`, and `changes_since` (which mailboxes got mail);
   - for operators (and controllers): `add_poster`, `add_local_domain`, and `remove_poster` for the posters that operator added;
   - for controllers only: `remove_poster` for any poster, `set_local_domains`, `set_operators`;
   - `stats`.
@@ -88,9 +91,31 @@ lists its commit and hash in `DEPLOYMENTS.md`.
 cargo test
 ```
 
+`pocketic/` holds an upgrade test from the heap version (ad7d370) to this one, in its own crate.
+It needs the [PocketIC server](https://github.com/dfinity/pocketic/releases) 16.1.0 and both
+modules:
+
+```sh
+cd pocketic
+POCKET_IC_BIN=/path/to/pocket-ic EPICBOX_OLD_WASM=/path/to/ad7d370.wasm \
+  EPICBOX_NEW_WASM=../target/wasm32-unknown-unknown/release/epicbox_store.wasm \
+  cargo test --release -- --nocapture
+```
+
 The tests include a message signed and encrypted by epic-wallet's own code, and the Epicbox address
 vectors from LEPIC (`testdata/epicbox/`), so signature and address checks are proven against what
 wallets produce.
+
+## Upgrades
+
+`icp canister install --mode upgrade` (and `icp deploy`) stop a running canister, install, and
+start it again, even when the install fails. Keep that stop: the sweep timer makes calls to the
+canister itself, and a stopped canister has none open while the code changes.
+
+```sh
+icp canister install m6po5-ayaaa-aaaag-azikq-cai -e ic --mode upgrade \
+  --wasm target/wasm32-unknown-unknown/release/epicbox_store.wasm
+```
 
 ## Control
 

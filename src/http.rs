@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::store::{
-    CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, Route, SignedMade, SignedPull, State, TTL_NS, check_made,
+    CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, REPLY_BYTES, Route, SignedMade, SignedPull, State, TTL_NS,
+    check_made,
 };
 
 pub const PROTOCOL: &str = "epicbox-https/0.1";
@@ -141,7 +142,7 @@ fn info(state: &State) -> Value {
     json!({
         "protocol": PROTOCOL,
         "epicbox_protocol": "3.0.0",
-        "domains": state.local_domains.iter().collect::<Vec<_>>(),
+        "domains": state.local_domains().iter().collect::<Vec<_>>(),
         "challenge": format!("ebh-<unix seconds>-<random hex>, signed like Subscribe, accepted for {} s", CHALLENGE_WINDOW_S),
         "retention_s": TTL_NS / 1_000_000_000,
         "max_str_bytes": MAX_STR,
@@ -165,7 +166,7 @@ pub fn stats(state: &State, now_ns: u64) -> Value {
         "forward_failed": v.counters.forward_failed,
         "expired": v.counters.expired,
         "refused": v.counters.refused,
-        "duplicates": state.counters_extra.as_ref().map_or(0, |c| c.duplicates),
+        "duplicates": state.duplicates(),
         "local_domains": v.local_domains,
     })
 }
@@ -178,10 +179,11 @@ fn pull(state: &State, body: &[u8], now_ns: u64) -> Response {
         return Response::error(400, "1 to 64 mailboxes per pull");
     }
     let limit = req.limit.unwrap_or(MAX_PULL);
+    let mut budget = REPLY_BYTES;
     let results: Vec<Value> = req
         .mailboxes
         .iter()
-        .map(|auth| match state.pull_many_signed(auth, limit, now_ns) {
+        .map(|auth| match state.pull_many_signed(auth, limit, now_ns, &mut budget) {
             Ok(list) => json!({
                 "address": auth.address,
                 "messages": list.iter().map(|d| json!({
@@ -219,9 +221,9 @@ fn made(state: &mut State, body: &[u8], now_ns: u64) -> Response {
     for ack in b.acks.iter().take(MAX_PULL as usize) {
         let made =
             SignedMade { address: b.address.clone(), epicboxmsgid: ack.id.clone(), signature: ack.signature.clone() };
-        let before = state.counters.made;
+        let before = state.counters().made;
         match state.made_signed(&made, now_ns) {
-            Ok(()) if state.counters.made > before => done += 1,
+            Ok(()) if state.counters().made > before => done += 1,
             Ok(()) => {}
             Err(_) => refused += 1,
         }
@@ -263,7 +265,7 @@ pub(crate) mod tests {
     fn post_pull_made_over_https() {
         let (alice, bob) = (key(1), key(2));
         let mut s = State::default();
-        s.local_domains.insert("icpepicbox.btlabs.uk:443".into());
+        s.add_local_domain("icpepicbox.btlabs.uk:443");
         let str = format!(
             r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"00","salt":"01","nonce":"02"}}"#,
             address(&bob)
@@ -321,7 +323,7 @@ pub(crate) mod tests {
     fn https_posts_to_other_relays_are_refused() {
         let (alice, bob) = (key(1), key(2));
         let mut s = State::default();
-        s.local_domains.insert("icpepicbox.btlabs.uk:443".into());
+        s.add_local_domain("icpepicbox.btlabs.uk:443");
         let str = format!(
             r#"{{"destination":{{"public_key":"{}","domain":"epicbox.epiccash.com","port":443}},"encrypted_message":"00","salt":"01","nonce":"02"}}"#,
             address(&bob)
@@ -331,7 +333,7 @@ pub(crate) mod tests {
         let r = req("POST", "/v1/post", body.as_bytes());
         assert!(inspect(&s, &r, T0).unwrap_err().contains("own domains"));
         assert_eq!(update(&mut s, &r, T0).status, 400);
-        assert!(s.messages.is_empty() && s.outbound.is_empty());
+        assert_eq!(s.held(), 0);
     }
 
     #[test]
