@@ -9,7 +9,7 @@ Wasm, as `./build.sh` prints it for that commit and as the canister reports it
 | 2026-11-11 | `6b9319a` | `e12f1699074392f81208e01386563e377fb6b2c5cabc73ce88a7338add59b477` | upgrade, state kept |
 | 2026-11-11 | `24d14dd` | `dd7c399f895635451d17581a24c3964064446135c68af49c2a679b316f0dd196` | upgrade, state kept |
 | 2026-11-26 | `ad7d370` | `be816e15d1943836bd005e09ae09d91b3967ce5bf9f78af9a84da0345d9da4ec` | upgrade, state kept |
-| pending | `9d9f796` | `499607cbfd74bec443afa41a2b5e8353227bd6c867c8997ec77e5723424c74a4` | upgrade, heap state migrated to stable memory |
+| 2026-11-26 | `9d9f796` | `499607cbfd74bec443afa41a2b5e8353227bd6c867c8997ec77e5723424c74a4` | upgrade, heap state migrated to stable memory; snapshot `00000000000000000000000000c0ca150101` of the `ad7d370` state taken first, as this layout cannot be downgraded |
 
 Installs before 2026-11-11 were development builds made on Windows. They are not reproducible from
 this repository and are not listed.
