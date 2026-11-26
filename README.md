@@ -112,6 +112,9 @@ wallets produce.
 start it again, even when the install fails. Keep that stop: the sweep timer makes calls to the
 canister itself, and a stopped canister has none open while the code changes.
 
+An install is refused unless the canister holds enough cycles for it: on 2026-11-26 that was
+about 390 B, with 83 MB of memory. Check `Cycles:` in `icp canister status` and top up first.
+
 ```sh
 icp canister install m6po5-ayaaa-aaaag-azikq-cai -e ic --mode upgrade \
   --wasm target/wasm32-unknown-unknown/release/epicbox_store.wasm
@@ -119,7 +122,7 @@ icp canister install m6po5-ayaaa-aaaag-azikq-cai -e ic --mode upgrade \
 
 ## Control
 
-While the store is young it has one controller, BT Labs. The plan is a multi-approval controller,
+While the store is young it has two controllers, both BT Labs keys. The plan is a multi-approval controller,
 under which no upgrade happens without both parties' approval, and frozen code (no controller) once
 it has stopped changing. The controllers are always visible with the command above.
 
