@@ -723,7 +723,8 @@ mod tests {
     }
 
     #[test]
-    fn operators_may_only_add() {
+    fn operators_may_add_and_remove_posters_only() {
+        // `add_poster`, `remove_poster` and `add_local_domain` share `may_operate`; the rest is controller-only.
         let (op, other) = (Principal::from_slice(&[1; 10]), Principal::from_slice(&[2; 10]));
         let mut s = State::default();
         assert!(!s.may_operate(&op, false));

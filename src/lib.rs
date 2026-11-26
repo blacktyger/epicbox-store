@@ -74,7 +74,7 @@ fn require_controller() -> Result<(), String> {
     if ic_cdk::api::is_controller(&caller()) { Ok(()) } else { Err("controllers only".into()) }
 }
 
-/// Additive settings: a controller or an operator.
+/// Poster and domain changes (`add_poster`, `remove_poster`, `add_local_domain`): a controller or an operator.
 fn require_operator() -> Result<(), String> {
     let who = caller();
     let controller = ic_cdk::api::is_controller(&who);
@@ -199,7 +199,7 @@ fn add_poster(p: Principal) -> Result<(), String> {
 
 #[ic_cdk::update]
 fn remove_poster(p: Principal) -> Result<(), String> {
-    require_controller()?;
+    require_operator()?;
     STATE.with(|s| s.borrow_mut().posters.remove(&p));
     Ok(())
 }
