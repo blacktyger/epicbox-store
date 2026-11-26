@@ -1023,3 +1023,349 @@ impl State {
         self.unanswered.keys_range(..format!("{before_ns:020}~")).count() as u64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use k256::ecdsa::SigningKey;
+
+    use super::*;
+    use crate::http::tests::{address, key, sign};
+    use crate::store::DEFAULT_MAX_BYTES;
+
+    const T0: u64 = 1_800_000_000 * 1_000_000_000;
+    const TX: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+    fn fe() -> Principal {
+        Principal::from_slice(&[7; 10])
+    }
+
+    fn body(to: &SigningKey, extra: &str) -> String {
+        format!(
+            r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"{extra}","salt":"01","nonce":"02"}}"#,
+            address(to)
+        )
+    }
+
+    fn put(from: &SigningKey, to: &SigningKey, extra: &str, txid: Option<&str>) -> FePut {
+        let str = body(to, extra);
+        FePut {
+            from: address(from),
+            to: address(to),
+            signature: sign(from, &str),
+            str,
+            txid: txid.map(str::to_string),
+            txidsig: txid.map(|t| sign(from, t)),
+            remote_endpoint: None,
+        }
+    }
+
+    fn stored(r: Result<FePutResult, String>) -> u64 {
+        match r {
+            Ok(FePutResult::Stored(id)) => id,
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    fn changes(s: &State, seq: u64) -> ChangesPage {
+        match s.fe_changes(seq) {
+            FeChanges::Ok(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn version_names_the_core_it_was_built_with() {
+        let core = include_str!("../../../epicmail/crates/epicmail-core/Cargo.toml");
+        assert!(core.contains(&format!("version = \"{CORE_VERSION}\"")), "update CORE_VERSION");
+        let v = version();
+        assert_eq!((v.canister.as_str(), v.api_version), (env!("CARGO_PKG_VERSION"), 1));
+    }
+
+    #[test]
+    fn put_outcomes() {
+        let mut s = State::default();
+        let (alice, bob, carol) = (key(1), key(2), key(3));
+        let id = stored(s.fe_put(put(&alice, &bob, "00", None), fe(), T0));
+        assert_eq!(s.fe_put(put(&alice, &bob, "00", None), fe(), T0), Ok(FePutResult::Duplicate(id)));
+        let mut forged = put(&alice, &bob, "01", None);
+        forged.signature = sign(&carol, &forged.str);
+        assert_eq!(
+            s.fe_put(forged, fe(), T0),
+            Ok(FePutResult::Refused(refusal::BAD_POST_SIGNATURE.into()))
+        );
+        let mut half = put(&alice, &bob, "02", Some(TX));
+        half.txidsig = None;
+        assert!(matches!(s.fe_put(half, fe(), T0), Ok(FePutResult::Refused(_))));
+        let mut bad_endpoint = put(&alice, &bob, "03", None);
+        bad_endpoint.remote_endpoint = Some("no port here".into());
+        assert!(s.fe_put(bad_endpoint, fe(), T0).is_err());
+
+        // The first two keys of a txid take part; a third is refused, and a tombstone refuses all.
+        stored(s.fe_put(put(&alice, &bob, "10", Some(TX)), fe(), T0));
+        stored(s.fe_put(put(&bob, &alice, "11", Some(TX)), fe(), T0));
+        assert_eq!(s.fe_put(put(&carol, &bob, "12", Some(TX)), fe(), T0), Ok(FePutResult::NotParticipant));
+        assert_eq!(s.fe_unanswered(T0), 0, "bob answered");
+        let cancel = FeCancel { txid: TX.into(), participants: vec![address(&alice), address(&bob)], receiver: None, forwards: vec![] };
+        s.fe_cancel(&cancel, fe(), T0).unwrap();
+        assert_eq!(s.fe_put(put(&alice, &bob, "13", Some(TX)), fe(), T0), Ok(FePutResult::Cancelled));
+
+        // Caps: 20 per sender in a queue, 200 per queue.
+        let mut s = State::default();
+        for i in 0..20 {
+            stored(s.fe_put(put(&alice, &bob, &format!("{i:04}"), None), fe(), T0));
+        }
+        assert_eq!(s.fe_put(put(&alice, &bob, "x", None), fe(), T0), Ok(FePutResult::SenderCapped));
+        for n in 10..20u8 {
+            for i in 0..20 {
+                let full = s.queue_len(&address(&bob)) >= 200;
+                let r = s.fe_put(put(&key(n), &bob, &format!("{i:04}"), None), fe(), T0);
+                let want = if full { FePutResult::QueueFull } else { FePutResult::Stored(0) };
+                assert_eq!(std::mem::discriminant(&r.unwrap()), std::mem::discriminant(&want), "{n} {i}");
+            }
+        }
+        assert_eq!(s.queue_len(&address(&bob)), 200);
+        assert_eq!(s.fe_put(put(&key(30), &bob, "y", None), fe(), T0), Ok(FePutResult::QueueFull));
+        // Expired messages do not count once the cap is reached.
+        let later = T0 + TTL_NS;
+        stored(s.fe_put(put(&key(30), &bob, "y", None), fe(), later));
+    }
+
+    #[test]
+    fn the_byte_cap_refuses_with_the_core_text() {
+        let mut s = State::default();
+        assert_eq!(s.max_bytes(), DEFAULT_MAX_BYTES);
+        let p = put(&key(1), &key(2), "00", None);
+        s.set_max_bytes(p.str.len() as u64 + 10);
+        stored(s.fe_put(p, fe(), T0));
+        assert_eq!(
+            s.fe_put(put(&key(1), &key(2), "01", None), fe(), T0),
+            Ok(FePutResult::Refused(refusal::STORE_FULL.into()))
+        );
+        // The old post path meets the same cap.
+        let q = put(&key(3), &key(2), "02", None);
+        let slate = PostSlate { from: q.from, to: q.to, str: q.str, signature: q.signature };
+        assert_eq!(s.post(slate, fe(), T0).unwrap_err(), refusal::STORE_FULL);
+    }
+
+    #[test]
+    fn ack_removes_the_txid_siblings_in_that_queue_only() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        let a = stored(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0));
+        let b = stored(s.fe_put(put(&alice, &bob, "01", Some(TX)), fe(), T0));
+        let other = stored(s.fe_put(put(&alice, &bob, "02", None), fe(), T0));
+        let back = stored(s.fe_put(put(&bob, &alice, "03", Some(TX)), fe(), T0));
+        // The wrong queue removes nothing.
+        let wrong = QueueIds { queue: address(&alice), ids: vec![a] };
+        assert_eq!(s.fe_ack(&[wrong], T0), Ok(0));
+        assert_eq!(s.fe_ack(&[QueueIds { queue: address(&bob), ids: vec![a] }], T0), Ok(2));
+        assert!(s.message(a).is_none() && s.message(b).is_none());
+        assert!(s.message(other).is_some() && s.message(back).is_some());
+        assert_eq!(s.fe_ack(&[QueueIds { queue: address(&bob), ids: vec![a, other] }], T0), Ok(1));
+        assert_eq!(s.fe_tx_info(TX).participants.len(), 2);
+    }
+
+    #[test]
+    fn cancel_is_one_transaction() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        stored(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0));
+        stored(s.fe_put(put(&bob, &alice, "01", Some(TX)), fe(), T0));
+        let keep = stored(s.fe_put(put(&alice, &bob, "02", None), fe(), T0));
+        let txt = text::cancel_text(TX);
+        let frame = serde_json::json!({"type":"CancelTx","address":address(&alice),"epicboxtxid":TX,
+            "signature":sign(&alice, &txt),"cancelrequestid":"r1"})
+        .to_string();
+        let fwd = FeForward {
+            peer: "other.example:443".into(),
+            kind: ForwardKind::CancelTx,
+            frame: frame.clone(),
+            txid: None,
+            tx_keys: vec![],
+            expires_ns: T0 + TTL_NS,
+        };
+        let c = FeCancel {
+            txid: TX.into(),
+            participants: vec![address(&alice), address(&bob)],
+            receiver: Some(address(&bob)),
+            forwards: vec![fwd.clone(), fwd.clone()],
+        };
+        let w = s.fe_cancel(&c, fe(), T0).unwrap();
+        let mut both = vec![address(&alice), address(&bob)];
+        both.sort();
+        assert_eq!((w.queues, w.forwards_queued), (both, 1));
+        assert!(s.message(keep).is_some());
+        assert_eq!(s.fe_stats(T0).messages_waiting, 1);
+        let info = s.fe_tx_info(TX);
+        assert_eq!(info.tombstone.as_ref().map(|t| t.acknowledged), Some(false));
+        assert_eq!(s.fe_pending_cancels(&address(&bob)), vec![TX.to_string()]);
+        // A second cancel queues nothing new for a peer already told.
+        assert_eq!(s.fe_cancel(&c, fe(), T0).unwrap().forwards_queued, 0);
+        s.fe_ack_cancel(&address(&bob), TX);
+        assert!(s.fe_pending_cancels(&address(&bob)).is_empty());
+        assert_eq!(s.fe_tx_info(TX).tombstone.map(|t| t.acknowledged), Some(true));
+        // The cancel frame goes out through fe_forwards_due, not the old pull_outbound.
+        assert_eq!(s.fe_forward_peers_due(T0), vec!["other.example:443".to_string()]);
+        assert_eq!(s.fe_forwards_due("other.example:443", 10, T0)[0].frame, frame);
+        assert!(s.pull_outbound(10, T0).is_empty());
+        // Bad cancellations change nothing.
+        let mut bad = c.clone();
+        bad.txid = "short".into();
+        assert_eq!(s.fe_cancel(&bad, fe(), T0).unwrap_err(), refusal::CANCEL_BAD_TXID);
+        let mut forged = fwd.clone();
+        forged.frame = frame.replace(&sign(&alice, &txt), &sign(&key(9), &txt));
+        assert_eq!(s.fe_put_forward(forged, fe(), T0).unwrap_err(), refusal::CANCEL_BAD_SIGNATURE);
+        // Tombstones and links go with the sweep after retention.
+        s.sweep(T0 + TTL_NS, 500);
+        assert_eq!(s.fe_tx_info(TX), TxInfo { participants: vec![], endpoints: vec![], tombstone: None });
+        assert!(s.fe_pending_cancels(&address(&bob)).is_empty());
+        assert!(s.expiries.is_empty());
+    }
+
+    #[test]
+    fn the_change_log_has_puts_and_removals_from_every_writer() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        assert_eq!(changes(&s, 0), ChangesPage { seq: 0, changes: vec![] });
+        let a = stored(s.fe_put(put(&alice, &bob, "00", None), fe(), T0));
+        // The old post path lands in the same log.
+        let p = put(&alice, &bob, "01", None);
+        let id = s.post(PostSlate { from: p.from, to: p.to, str: p.str, signature: p.signature }, fe(), T0).unwrap();
+        let b: u64 = id.trim_start_matches("icp").parse().unwrap();
+        s.fe_ack(&[QueueIds { queue: address(&bob), ids: vec![a, b] }], T0).unwrap();
+        let page = changes(&s, 0);
+        assert_eq!(page.seq, 4);
+        assert!(matches!(&page.changes[0], Change::Put(m) if m.id == a && m.sender_key == address(&alice)));
+        assert!(matches!(&page.changes[1], Change::Put(m) if m.id == b));
+        assert_eq!(page.changes[2], Change::Removed { queue: address(&bob), ids: vec![a, b] });
+        assert_eq!(changes(&s, 2).changes.len(), 1);
+        assert_eq!(changes(&s, 4).changes, vec![]);
+        assert!(matches!(s.fe_changes(5), FeChanges::Err(_)));
+        // Expiry is a removal too; the log keeps a week, then a cursor that old gets Gap.
+        let c = stored(s.fe_put(put(&alice, &bob, "02", None), fe(), T0 + 1));
+        s.sweep(T0 + TTL_NS + 1, 500);
+        let page = changes(&s, 5);
+        assert_eq!(page.changes, vec![Change::Removed { queue: address(&bob), ids: vec![c] }]);
+        s.sweep(T0 + 2 * TTL_NS + 2, 500);
+        assert_eq!(s.fe_changes(0), FeChanges::Gap);
+        assert_eq!(changes(&s, page.seq).changes, vec![]);
+        // The old change feed is unchanged by the new log.
+        assert_eq!(s.changes_since(0).1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn snapshot_and_fetch_page() {
+        let mut s = State::default();
+        let empty = s.fe_snapshot(None, 10, T0);
+        assert_eq!((empty.seq, empty.msgs.len(), empty.done), (0, 0, true));
+        let bob = key(2);
+        let ids: Vec<u64> = (0..5).map(|i| stored(s.fe_put(put(&key(10 + i), &bob, "00", None), fe(), T0))).collect();
+        let first = s.fe_snapshot(None, 2, T0);
+        assert_eq!((first.msgs.iter().map(|m| m.id).collect::<Vec<_>>(), first.done), (ids[..2].to_vec(), false));
+        assert_eq!(first.seq, 5);
+        let rest = s.fe_snapshot(Some(ids[1]), 10, T0);
+        assert_eq!((rest.msgs.len(), rest.done), (3, true));
+        assert!(s.fe_snapshot(None, 10, T0 + TTL_NS).msgs.is_empty());
+        let got = s.fe_fetch(&[ids[3], 999, ids[0]], T0).unwrap();
+        assert_eq!(got.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[3], ids[0]]);
+        assert_eq!(got[0].from, address(&key(13)));
+        assert!(s.fe_fetch(&vec![1; MAX_PAGE + 1], T0).is_err());
+        // A reply stops before REPLY_BYTES.
+        let mut s = State::default();
+        let big = "0".repeat(MAX_STR - 300);
+        let ids: Vec<u64> =
+            (0..20).map(|i| stored(s.fe_put(put(&key(10 + i), &bob, &big, None), fe(), T0))).collect();
+        let got = s.fe_fetch(&ids, T0).unwrap();
+        assert!(got.len() < ids.len() && !got.is_empty());
+        assert!(got.iter().map(|m| m.str.len()).sum::<usize>() <= REPLY_BYTES);
+    }
+
+    #[test]
+    fn forwards_queue_once_and_take_results() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        let str = body(&bob, "00");
+        let frame = serde_json::json!({"type":"PostSlate","from":address(&alice),"to":address(&bob),"str":str,
+            "signature":sign(&alice,&str),"epicboxtxid":TX,"epicboxtxidsig":sign(&alice, TX)})
+        .to_string();
+        let f = FeForward {
+            peer: "peer.example:443".into(),
+            kind: ForwardKind::PostSlate,
+            frame,
+            txid: Some(TX.into()),
+            tx_keys: vec![address(&alice), address(&bob)],
+            expires_ns: u64::MAX,
+        };
+        assert_eq!(s.fe_put_forward(f.clone(), fe(), T0), Ok(true));
+        assert_eq!(s.fe_put_forward(f.clone(), fe(), T0), Ok(false));
+        assert!(s.fe_put_forward(FeForward { kind: ForwardKind::CancelTx, ..f.clone() }, fe(), T0).is_err());
+        assert_eq!(s.fe_tx_info(TX).endpoints, vec!["peer.example:443".to_string()]);
+        let row = s.fe_forwards_due("peer.example:443", 10, T0).remove(0);
+        let retry = ForwardOutcome::Failed { next_ns: T0 + 100, error: "e".repeat(500), drop: false };
+        s.fe_forward_results(&[ForwardResult { id: row.id, outcome: retry }]).unwrap();
+        assert!(s.fe_forward_peers_due(T0).is_empty());
+        let row = s.fe_forwards_due("peer.example:443", 10, T0 + 100).remove(0);
+        assert_eq!(row.attempts, 1);
+        assert_eq!(s.forward(row.id).unwrap().last_error.unwrap().len(), 200);
+        assert_eq!(s.forward(row.id).unwrap().expires_ns, T0 + TTL_NS, "expiry clamped to retention");
+        s.fe_forward_results(&[ForwardResult { id: row.id, outcome: ForwardOutcome::Done }]).unwrap();
+        assert_eq!(s.fe_stats(T0).forwards_waiting, 0);
+        assert_eq!(s.fe_stats(T0).forward_peers, 0);
+        assert_eq!(s.fe_put_forward(f, fe(), T0), Ok(true), "requeued once the first one went");
+    }
+
+    #[test]
+    fn challenges_are_single_use_until_they_expire() {
+        let mut s = State::default();
+        assert_eq!(s.fe_use_challenge("k", T0 + 10, T0), Ok(true));
+        assert_eq!(s.fe_use_challenge("k", T0 + 10, T0), Ok(false));
+        assert!(s.fe_use_challenge("", T0, T0).is_err());
+        s.sweep(T0 + 10, 500);
+        assert_eq!(s.fe_use_challenge("k", T0 + 10, T0 + 10), Ok(true));
+    }
+
+    #[test]
+    fn unanswered_counts_transactions_without_a_reply_or_tombstone() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        stored(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0));
+        assert_eq!((s.fe_unanswered(T0 - 1), s.fe_unanswered(T0)), (0, 1));
+        let other = "BBCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        stored(s.fe_put(put(&alice, &bob, "01", Some(other)), fe(), T0));
+        let c = FeCancel { txid: other.into(), participants: vec![address(&alice)], receiver: None, forwards: vec![] };
+        s.fe_cancel(&c, fe(), T0).unwrap();
+        assert_eq!(s.fe_unanswered(T0), 1);
+    }
+
+    #[test]
+    fn only_frontends_pass() {
+        let mut s = State::default();
+        assert!(!s.is_frontend(&fe()));
+        s.set_frontends(&[fe()]);
+        assert!(s.is_frontend(&fe()) && !s.is_frontend(&Principal::anonymous()));
+        assert_eq!(s.frontends(), vec![fe()]);
+        let stranger = crate::inspect::Caller { who: Principal::anonymous(), controller: true };
+        let front = crate::inspect::Caller { who: fe(), controller: false };
+        let arg = candid::encode_one(&put(&key(1), &key(2), "00", None)).unwrap();
+        assert_eq!(crate::inspect::inspect(&s, "fe_put", &arg, &stranger, T0).unwrap_err(), "Unauthorized.");
+        assert!(crate::inspect::inspect(&s, "fe_put", &arg, &front, T0).is_ok());
+        let p = candid::encode_one(&vec![fe()]).unwrap();
+        assert!(crate::inspect::inspect(&s, "set_frontends", &p, &front, T0).is_err());
+        assert!(crate::inspect::inspect(&s, "set_frontends", &p, &stranger, T0).is_ok());
+    }
+
+    #[test]
+    fn indexes_are_built_for_a_store_that_has_none() {
+        let mut s = State::default();
+        let (alice, bob) = (key(1), key(2));
+        let id = stored(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0));
+        // Forget the indexes, as a 0.1 store has none, and build them again.
+        s.dedupe.clear_new();
+        s.sender_counts.clear_new();
+        s.txid_index.clear_new();
+        s.build_indexes();
+        assert_eq!(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0), Ok(FePutResult::Duplicate(id)));
+        assert_eq!(s.fe_ack(&[QueueIds { queue: address(&bob), ids: vec![id] }], T0), Ok(1));
+        assert!(s.dedupe.is_empty() && s.sender_counts.is_empty() && s.txid_index.is_empty());
+    }
+}
