@@ -25,7 +25,7 @@ One `MemoryManager` over the canister's stable memory hands out these virtual me
 | 11 | `FE_LOG` | `u64` seq → `ChangeRecord` | front-end change log: puts and removals by every writer |
 | 12 | `INDEXES` | `IxKey` (1-byte tag, then the key) → (`u64`, `u64`) | the front-end's ten indexes, below |
 
-Ids 9 to 12 came with the front-end API (api_version 1, epicmail `docs/icp-mailbox.md` §7). Ids
+Ids 9 to 12 came with the front-end API (api_version 1, `epicbox-store.did`). Ids
 13 to 21 are unused: this layout had a map per index there, never installed, and each empty map
 took an 8 MiB bucket.
 

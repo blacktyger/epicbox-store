@@ -181,8 +181,8 @@ icp canister install m6po5-ayaaa-aaaag-azikq-cai -e ic --mode upgrade \
 
 ## Control
 
-While the store is young it has two controllers, both BT Labs keys. The plan is a multi-approval controller,
-under which no upgrade happens without both parties' approval, and frozen code (no controller) once
+While the store is young it has two controllers. The plan is a multi-approval controller,
+under which no upgrade happens without every approver's consent, and frozen code (no controller) once
 it has stopped changing. The controllers are always visible with the command above.
 
 Routine settings (adding a poster or a local domain, and removing a poster the operator itself added)
