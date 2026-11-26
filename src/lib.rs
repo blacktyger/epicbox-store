@@ -69,8 +69,10 @@ fn with_state_mut<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(s.borrow_mut().as_mut().expect("state opened in init or post_upgrade")))
 }
 
-/// How often the timer sweeps, and how many entries of each kind one sweep removes at most.
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How often the timer sweeps, and how many entries of each kind one sweep removes at most. Each run
+/// is billed as two update executions whatever it removes (about 26 M cycles here), so hourly: reads
+/// already treat anything past retention as gone.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const SWEEP_BATCH: usize = 500;
 
 fn start_sweeping() {

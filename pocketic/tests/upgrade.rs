@@ -363,7 +363,7 @@ fn upgrade_from_the_heap_version_keeps_everything() {
     // The timer sweeps what is past retention.
     b.pic.advance_time(Duration::from_secs(7 * 24 * 3600 + 120));
     for _ in 0..20 {
-        b.pic.advance_time(Duration::from_secs(61));
+        b.pic.advance_time(Duration::from_secs(3601));
         b.pic.tick();
         if b.stats().messages == 0 {
             break;

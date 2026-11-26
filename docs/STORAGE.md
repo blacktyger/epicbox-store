@@ -83,7 +83,7 @@ retention, the same as the messages they announced.
 
 ## Retention and the sweep
 
-A timer runs every 60 seconds and removes, in batches of 500:
+A timer runs every hour and removes, in batches of 500:
 
 - messages and forwards past 7 days (both maps are in id order, which is time order, so the
   sweep reads from the front and stops at the first live entry); each counts in
