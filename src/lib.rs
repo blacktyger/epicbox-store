@@ -11,6 +11,7 @@
 
 pub mod frontend;
 pub mod http;
+mod index;
 pub mod inspect;
 pub mod layout;
 pub mod store;

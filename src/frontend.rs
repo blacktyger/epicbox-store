@@ -16,13 +16,14 @@ use epicmail_core::post::{PostReq, check_envelope};
 use epicmail_core::{ids, refusal, sig, text, tx};
 use sha2::{Digest, Sha256};
 
+use crate::index::*;
 use crate::layout::{
     ChangeRecord, ChangeV1, ForwardKind, ForwardV1, LoggedChange, LoggedPut, MessageV1, QueueKey, TombstoneRecord,
     TombstoneV1, TxLinkRecord, TxLinkV1,
 };
 use crate::store::{
     CheckedSlate, MAX_PENDING_PER_QUEUE, MAX_PENDING_PER_SENDER_AND_QUEUE, MAX_STR, PostSlate, REPLY_BYTES, State,
-    TTL_NS, check_slate_tx, forward_bytes, forward_peer_key, live,
+    TTL_NS, check_slate_tx, forward_bytes, live,
 };
 
 /// The front-end API version `version` reports. A breaking change to the fe_* contract bumps it.
@@ -236,37 +237,6 @@ fn forward_digest(peer: &str, frame: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn sender_key(queue: &str, sender: &str) -> String {
-    format!("{queue} {sender}")
-}
-
-fn txid_key(txid: &str, queue: &str, id: u64) -> String {
-    format!("{txid} {queue} {id:020}")
-}
-
-fn pending_key(receiver: &str, created_ns: u64, txid: &str) -> String {
-    format!("{receiver} {created_ns:020} {txid}")
-}
-
-fn unanswered_key(at_ns: u64, txid: &str) -> String {
-    format!("{at_ns:020} {txid}")
-}
-
-const EXPIRY_TOMBSTONE: char = 't';
-const EXPIRY_TXLINK: char = 'l';
-const EXPIRY_CHALLENGE: char = 'c';
-
-fn expiry_key(kind: char, expires_ns: u64, key: &str) -> String {
-    format!("{kind}{expires_ns:020} {key}")
-}
-
-/// The keys of `prefix`: `prefix` itself, then everything up to `prefix~`. Every key text in these
-/// indexes is base58, hex, digits or `domain:port`, all below `~`.
-fn prefix_range(prefix: String) -> std::ops::Range<String> {
-    let end = format!("{prefix}~");
-    prefix..end
-}
-
 fn last_field(key: &str) -> &str {
     key.rsplit_once(' ').map_or(key, |(_, t)| t)
 }
@@ -340,47 +310,31 @@ impl State {
     // The hooks every writer goes through (store.rs calls them).
 
     pub(crate) fn index_message(&mut self, id: u64, m: &MessageV1) {
-        self.dedupe.insert(message_digest(&m.queue, &m.sender, &m.str, &m.signature), id);
-        let k = sender_key(&m.queue, &m.sender);
-        let n = self.sender_counts.get(&k).unwrap_or(0);
-        self.sender_counts.insert(k, n + 1);
+        self.index.insert(dedupe_key(&message_digest(&m.queue, &m.sender, &m.str, &m.signature)), id);
+        self.index.count_up(sender_key(&m.queue, &m.sender));
         if let Some(t) = &m.txid {
-            self.txid_index.insert(txid_key(t, &m.queue, id), ());
+            self.index.mark(txid_key(t, &m.queue, id));
         }
     }
 
     pub(crate) fn unindex_message(&mut self, id: u64, m: &MessageV1) {
-        let d = message_digest(&m.queue, &m.sender, &m.str, &m.signature);
-        if self.dedupe.get(&d) == Some(id) {
-            self.dedupe.remove(&d);
-        }
-        let k = sender_key(&m.queue, &m.sender);
-        match self.sender_counts.get(&k).unwrap_or(0) {
-            0 | 1 => self.sender_counts.remove(&k),
-            n => self.sender_counts.insert(k, n - 1),
-        };
+        self.index.remove_if(&dedupe_key(&message_digest(&m.queue, &m.sender, &m.str, &m.signature)), id);
+        self.index.count_down(sender_key(&m.queue, &m.sender));
         if let Some(t) = &m.txid {
-            self.txid_index.remove(&txid_key(t, &m.queue, id));
+            self.index.remove(&txid_key(t, &m.queue, id));
         }
     }
 
     pub(crate) fn index_forward(&mut self, id: u64, f: &ForwardV1) {
-        self.forward_dedupe.insert(forward_digest(&f.peer, &f.frame), id);
-        self.forward_peers.insert(forward_peer_key(&f.peer, id), (f.next_at_ns, f.expires_ns));
-        let n = self.forward_peer_counts.get(&f.peer).unwrap_or(0);
-        self.forward_peer_counts.insert(f.peer.clone(), n + 1);
+        self.index.insert(forward_dedupe_key(&forward_digest(&f.peer, &f.frame)), id);
+        self.index.insert_pair(forward_peer_key(&f.peer, id), (f.next_at_ns, f.expires_ns));
+        self.index.count_up(peer_count_key(&f.peer));
     }
 
     pub(crate) fn unindex_forward(&mut self, id: u64, f: &ForwardV1) {
-        let d = forward_digest(&f.peer, &f.frame);
-        if self.forward_dedupe.get(&d) == Some(id) {
-            self.forward_dedupe.remove(&d);
-        }
-        self.forward_peers.remove(&forward_peer_key(&f.peer, id));
-        match self.forward_peer_counts.get(&f.peer).unwrap_or(0) {
-            0 | 1 => self.forward_peer_counts.remove(&f.peer),
-            n => self.forward_peer_counts.insert(f.peer.clone(), n - 1),
-        };
+        self.index.remove_if(&forward_dedupe_key(&forward_digest(&f.peer, &f.frame)), id);
+        self.index.remove(&forward_peer_key(&f.peer, id));
+        self.index.count_down(peer_count_key(&f.peer));
     }
 
     /// Appends to the front-end change log, dropping the oldest entry past `FE_LOG_MAX`.
@@ -427,16 +381,18 @@ impl State {
         let mut left = batch;
         for kind in [EXPIRY_CHALLENGE, EXPIRY_TXLINK, EXPIRY_TOMBSTONE] {
             while left > 0 {
-                let Some(k) = self.expiries.keys_range(kind.to_string()..).next() else { break };
-                let Some((expires, key)) = k.strip_prefix(kind).and_then(|r| r.split_once(' ')) else { break };
+                let Some((k, _)) = self.index.prefix(expiry_prefix(kind)).next() else { break };
+                let Some((expires, key)) = k.key_text().strip_prefix(kind).and_then(|r| r.split_once(' ')) else {
+                    break;
+                };
                 if expires.parse::<u64>().map_or(true, |e| e > now_ns) {
                     break;
                 }
                 let key = key.to_string();
-                self.expiries.remove(&k);
+                self.index.remove(&k);
                 match kind {
                     EXPIRY_CHALLENGE => {
-                        self.used_challenges.remove(&key);
+                        self.index.remove(&challenge_key(&key));
                     }
                     EXPIRY_TXLINK => self.drop_txlink(&key),
                     _ => self.drop_tombstone(&key),
@@ -459,7 +415,7 @@ impl State {
             && let Some((_, at)) = &l.origin
             && l.answered_ns.is_none()
         {
-            self.unanswered.remove(&unanswered_key(*at, txid));
+            self.index.remove(&unanswered_key(*at, txid));
         }
     }
 
@@ -467,7 +423,7 @@ impl State {
         if let Some(TombstoneRecord::V1(t)) = self.tombstones.remove(&txid.to_string())
             && let Some(r) = &t.receiver
         {
-            self.pending_cancels.remove(&pending_key(r, t.created_ns, txid));
+            self.index.remove(&pending_key(r, t.created_ns, txid));
         }
     }
 
@@ -491,21 +447,21 @@ impl State {
                 None if first => {
                     l.origin = Some((sender.to_string(), now_ns));
                     if self.tombstone(txid).is_none() {
-                        self.unanswered.insert(unanswered_key(now_ns, txid), ());
+                        self.index.mark(unanswered_key(now_ns, txid));
                     }
                 }
                 Some((origin, at)) if origin != sender && l.answered_ns.is_none() => {
                     l.answered_ns = Some(now_ns);
-                    self.unanswered.remove(&unanswered_key(*at, txid));
+                    self.index.remove(&unanswered_key(*at, txid));
                 }
                 _ => {}
             }
         }
         if let Some(o) = &old {
-            self.expiries.remove(&expiry_key(EXPIRY_TXLINK, o.expires_ns, txid));
+            self.index.remove(&expiry_key(EXPIRY_TXLINK, o.expires_ns, txid));
         }
         l.expires_ns = now_ns.saturating_add(TTL_NS);
-        self.expiries.insert(expiry_key(EXPIRY_TXLINK, l.expires_ns, txid), ());
+        self.index.mark(expiry_key(EXPIRY_TXLINK, l.expires_ns, txid));
         self.txlinks.insert(txid.to_string(), TxLinkRecord::V1(l));
     }
 
@@ -540,7 +496,7 @@ impl State {
                 tx::TxGate::Proceed { first_of_tx: f } => first_of_tx = f,
             }
         }
-        if let Some(id) = self.dedupe.get(&message_digest(&queue, &sender, &slate.str, &slate.signature))
+        if let Some(id) = self.index.get(&dedupe_key(&message_digest(&queue, &sender, &slate.str, &slate.signature)))
             && self.queue_index.get(&QueueKey { queue: queue.clone(), id }).is_some_and(|s| live(s.at, now_ns))
         {
             self.meta.duplicates += 1;
@@ -548,7 +504,7 @@ impl State {
             return Ok(FePutResult::Duplicate(id));
         }
         let mut in_queue = self.queue_len(&queue) as i64;
-        let mut from_sender = self.sender_counts.get(&sender_key(&queue, &sender)).unwrap_or(0) as i64;
+        let mut from_sender = self.index.get(&sender_key(&queue, &sender)).unwrap_or(0) as i64;
         let caps = (MAX_PENDING_PER_QUEUE as u32, MAX_PENDING_PER_SENDER_AND_QUEUE as u32);
         if tx::cap_gate(in_queue, from_sender, caps.0, caps.1).is_some() {
             // At a cap: count again without what expired and is not swept yet.
@@ -627,7 +583,7 @@ impl State {
     /// Queues a frame for a peer. False: the same frame is already queued for that peer.
     pub fn fe_put_forward(&mut self, f: FeForward, poster: Principal, now_ns: u64) -> Result<bool, String> {
         let row = self.forward_row(&f, poster, now_ns)?;
-        if let Some(id) = self.forward_dedupe.get(&forward_digest(&row.peer, &row.frame))
+        if let Some(id) = self.index.get(&forward_dedupe_key(&forward_digest(&row.peer, &row.frame)))
             && self.forwards.contains_key(&id)
         {
             return Ok(false);
@@ -750,9 +706,9 @@ impl State {
                 removed += 1;
                 if let Some(t) = &m.txid {
                     let siblings: Vec<u64> = self
-                        .txid_index
-                        .keys_range(prefix_range(format!("{t} {queue} ")))
-                        .filter_map(|k| last_field(&k).parse().ok())
+                        .index
+                        .prefix(txid_prefix(t, Some(&queue)))
+                        .filter_map(|(k, _)| last_field(k.key_text()).parse().ok())
                         .collect();
                     for s in siblings {
                         removed += u64::from(self.remove_message(s, now_ns).is_some());
@@ -768,12 +724,11 @@ impl State {
     /// Peers with a forward due, the longest waiting first.
     pub fn fe_forward_peers_due(&self, now_ns: u64) -> Vec<String> {
         let mut due: BTreeMap<String, u64> = BTreeMap::new();
-        for e in self.forward_peers.iter() {
-            let (next_at, expires) = e.value();
+        for (k, (next_at, expires)) in self.index.prefix(forward_peer_prefix(None)) {
             if next_at > now_ns || now_ns >= expires {
                 continue;
             }
-            let Some((peer, _)) = e.key().rsplit_once(' ') else { continue };
+            let Some((peer, _)) = k.key_text().rsplit_once(' ') else { continue };
             let at = due.entry(peer.to_string()).or_insert(next_at);
             *at = (*at).min(next_at);
         }
@@ -787,12 +742,11 @@ impl State {
         let limit = (limit as usize).clamp(1, MAX_FORWARDS_DUE);
         let mut out = Vec::new();
         let mut reply = 0usize;
-        for e in self.forward_peers.range(prefix_range(format!("{peer} "))) {
-            let (next_at, expires) = e.value();
+        for (k, (next_at, expires)) in self.index.prefix(forward_peer_prefix(Some(peer))) {
             if next_at > now_ns || now_ns >= expires {
                 continue;
             }
-            let Some(id) = last_field(e.key()).parse::<u64>().ok() else { continue };
+            let Some(id) = last_field(k.key_text()).parse::<u64>().ok() else { continue };
             let Some(f) = self.forward(id) else { continue };
             let size = ROW_OVERHEAD + f.peer.len() + f.frame.len();
             if out.len() >= limit || reply + size > REPLY_BYTES {
@@ -849,8 +803,8 @@ impl State {
     pub fn fe_tx_info(&self, txid: &str) -> TxInfo {
         let link = self.txlink(txid).unwrap_or_default();
         let mut participants: Vec<String> = link.participants.into_iter().collect();
-        for k in self.txid_index.keys_range(prefix_range(format!("{txid} "))) {
-            let mut parts = k.split(' ');
+        for (k, _) in self.index.prefix(txid_prefix(txid, None)) {
+            let mut parts = k.key_text().split(' ');
             let (Some(_), Some(queue), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let Ok(id) = id.parse::<u64>() else { continue };
             tx::add_participant(&mut participants, queue.to_string());
@@ -904,9 +858,9 @@ impl State {
             Some(t) => t,
             None => {
                 if let Some(r) = &c.receiver {
-                    self.pending_cancels.insert(pending_key(r, now_ns, txid), ());
+                    self.index.mark(pending_key(r, now_ns, txid));
                 }
-                self.expiries.insert(expiry_key(EXPIRY_TOMBSTONE, now_ns.saturating_add(TTL_NS), txid), ());
+                self.index.mark(expiry_key(EXPIRY_TOMBSTONE, now_ns.saturating_add(TTL_NS), txid));
                 TombstoneV1 {
                     participants: c.participants.clone(),
                     receiver: c.receiver.clone(),
@@ -917,10 +871,10 @@ impl State {
             }
         };
         let waiting: Vec<(String, u64)> = self
-            .txid_index
-            .keys_range(prefix_range(format!("{txid} ")))
-            .filter_map(|k| {
-                let mut parts = k.split(' ').skip(1);
+            .index
+            .prefix(txid_prefix(txid, None))
+            .filter_map(|(k, _)| {
+                let mut parts = k.key_text().split(' ').skip(1);
                 Some((parts.next()?.to_string(), parts.next()?.parse().ok()?))
             })
             .collect();
@@ -934,14 +888,14 @@ impl State {
             && let Some((_, at)) = l.origin
             && l.answered_ns.is_none()
         {
-            self.unanswered.remove(&unanswered_key(at, txid));
+            self.index.remove(&unanswered_key(at, txid));
         }
         let mut forwards_queued = 0u32;
         for row in rows {
             if !tomb.cancel_peers.insert(row.peer.clone()) {
                 continue;
             }
-            if let Some(id) = self.forward_dedupe.get(&forward_digest(&row.peer, &row.frame))
+            if let Some(id) = self.index.get(&forward_dedupe_key(&forward_digest(&row.peer, &row.frame)))
                 && self.forwards.contains_key(&id)
             {
                 continue;
@@ -958,10 +912,10 @@ impl State {
 
     /// Tombstones for `receiver` it has not acknowledged, oldest first.
     pub fn fe_pending_cancels(&self, receiver: &str) -> Vec<String> {
-        self.pending_cancels
-            .keys_range(prefix_range(format!("{receiver} ")))
+        self.index
+            .prefix(pending_prefix(receiver))
             .take(MAX_PENDING_CANCELS)
-            .map(|k| last_field(&k).to_string())
+            .map(|(k, _)| last_field(k.key_text()).to_string())
             .collect()
     }
 
@@ -971,7 +925,7 @@ impl State {
             return;
         }
         t.acknowledged = true;
-        self.pending_cancels.remove(&pending_key(receiver, t.created_ns, txid));
+        self.index.remove(&pending_key(receiver, t.created_ns, txid));
         self.tombstones.insert(txid.to_string(), TombstoneRecord::V1(t));
     }
 
@@ -981,12 +935,12 @@ impl State {
         if key.is_empty() || key.len() > MAX_CHALLENGE_KEY {
             return Err(format!("The key must be 1 to {MAX_CHALLENGE_KEY} bytes."));
         }
-        if self.used_challenges.contains_key(&key.to_string()) {
+        if self.index.contains(&challenge_key(key)) {
             return Ok(false);
         }
         let expires = expires_ns.clamp(now_ns, now_ns.saturating_add(TTL_NS));
-        self.used_challenges.insert(key.to_string(), expires);
-        self.expiries.insert(expiry_key(EXPIRY_CHALLENGE, expires, key), ());
+        self.index.insert(challenge_key(key), expires);
+        self.index.mark(expiry_key(EXPIRY_CHALLENGE, expires, key));
         Ok(true)
     }
 
@@ -1009,7 +963,7 @@ impl State {
             mailboxes_waiting: self.queue_sizes.len(),
             oldest_waiting_ns: first_live.map(|crate::layout::MessageRecord::V1(m)| m.posted_ns),
             forwards_waiting: self.forwards.len(),
-            forward_peers: self.forward_peer_counts.len(),
+            forward_peers: self.index.count(crate::index::FORWARD_PEER_COUNTS),
             oldest_forward_ns: first_forward.map(|crate::layout::ForwardRecord::V1(f)| f.created_ns),
             tombstones: self.tombstones.len(),
             bytes: self.meta.bytes,
@@ -1020,7 +974,7 @@ impl State {
     /// Transactions started at or before `before_ns` that the other party never answered and
     /// nobody cancelled.
     pub fn fe_unanswered(&self, before_ns: u64) -> u64 {
-        self.unanswered.keys_range(..format!("{before_ns:020}~")).count() as u64
+        self.index.range(unanswered_upto(before_ns)).count() as u64
     }
 }
 
@@ -1219,7 +1173,7 @@ mod tests {
         s.sweep(T0 + TTL_NS, 500);
         assert_eq!(s.fe_tx_info(TX), TxInfo { participants: vec![], endpoints: vec![], tombstone: None });
         assert!(s.fe_pending_cancels(&address(&bob)).is_empty());
-        assert!(s.expiries.is_empty());
+        assert_eq!(s.index.count(crate::index::EXPIRIES), 0);
     }
 
     #[test]
@@ -1360,12 +1314,10 @@ mod tests {
         let (alice, bob) = (key(1), key(2));
         let id = stored(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0));
         // Forget the indexes, as a 0.1 store has none, and build them again.
-        s.dedupe.clear_new();
-        s.sender_counts.clear_new();
-        s.txid_index.clear_new();
+        s.index.clear();
         s.build_indexes();
         assert_eq!(s.fe_put(put(&alice, &bob, "00", Some(TX)), fe(), T0), Ok(FePutResult::Duplicate(id)));
         assert_eq!(s.fe_ack(&[QueueIds { queue: address(&bob), ids: vec![id] }], T0), Ok(1));
-        assert!(s.dedupe.is_empty() && s.sender_counts.is_empty() && s.txid_index.is_empty());
+        assert!(s.index.is_empty());
     }
 }

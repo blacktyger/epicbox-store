@@ -10,6 +10,7 @@ use epicmail_core::post::{PostReq, check_envelope, route};
 use epicmail_core::{refusal, sig, tx};
 use sha2::{Digest, Sha256};
 
+use crate::index::{Indexes, forward_peer_key};
 use crate::layout::{
     self, ChangeRecord, ForwardKind, ForwardRecord, ForwardV1, MessageRecord, MessageV1, MetaRecord, MetaV1, QueueKey,
     Stamp, TombstoneRecord, TxLinkRecord,
@@ -328,16 +329,8 @@ pub struct State {
     pub(crate) tombstones: StableBTreeMap<String, TombstoneRecord, Mem>,
     pub(crate) txlinks: StableBTreeMap<String, TxLinkRecord, Mem>,
     pub(crate) fe_log: StableBTreeMap<u64, ChangeRecord, Mem>,
-    pub(crate) dedupe: StableBTreeMap<[u8; 32], u64, Mem>,
-    pub(crate) sender_counts: StableBTreeMap<String, u64, Mem>,
-    pub(crate) txid_index: StableBTreeMap<String, (), Mem>,
-    pub(crate) pending_cancels: StableBTreeMap<String, (), Mem>,
-    pub(crate) unanswered: StableBTreeMap<String, (), Mem>,
-    pub(crate) used_challenges: StableBTreeMap<String, u64, Mem>,
-    pub(crate) forward_dedupe: StableBTreeMap<[u8; 32], u64, Mem>,
-    pub(crate) forward_peers: StableBTreeMap<String, (u64, u64), Mem>,
-    pub(crate) forward_peer_counts: StableBTreeMap<String, u64, Mem>,
-    pub(crate) expiries: StableBTreeMap<String, (), Mem>,
+    /// The front-end's indexes (`index.rs`).
+    pub(crate) index: Indexes,
     /// Where the rolling sweeps of `seen` and `http_rate` go on; not kept across upgrades.
     seen_cursor: Option<String>,
     rate_cursor: Option<String>,
@@ -395,16 +388,7 @@ impl State {
             tombstones: StableBTreeMap::init(mm.get(layout::TOMBSTONES)),
             txlinks: StableBTreeMap::init(mm.get(layout::TXLINKS)),
             fe_log: StableBTreeMap::init(mm.get(layout::FE_LOG)),
-            dedupe: StableBTreeMap::init(mm.get(layout::DEDUPE)),
-            sender_counts: StableBTreeMap::init(mm.get(layout::SENDER_COUNTS)),
-            txid_index: StableBTreeMap::init(mm.get(layout::TXID_INDEX)),
-            pending_cancels: StableBTreeMap::init(mm.get(layout::PENDING_CANCELS)),
-            unanswered: StableBTreeMap::init(mm.get(layout::UNANSWERED)),
-            used_challenges: StableBTreeMap::init(mm.get(layout::USED_CHALLENGES)),
-            forward_dedupe: StableBTreeMap::init(mm.get(layout::FORWARD_DEDUPE)),
-            forward_peers: StableBTreeMap::init(mm.get(layout::FORWARD_PEERS)),
-            forward_peer_counts: StableBTreeMap::init(mm.get(layout::FORWARD_PEER_COUNTS)),
-            expiries: StableBTreeMap::init(mm.get(layout::EXPIRIES)),
+            index: Indexes::init(mm.get(layout::INDEXES)),
             seen_cursor: None,
             rate_cursor: None,
         };
@@ -517,7 +501,7 @@ impl State {
 
     /// Writes back a forward that is already queued, with a new schedule or attempt count.
     pub(crate) fn put_forward_row(&mut self, id: u64, f: ForwardV1) {
-        self.forward_peers.insert(forward_peer_key(&f.peer, id), (f.next_at_ns, f.expires_ns));
+        self.index.insert_pair(forward_peer_key(&f.peer, id), (f.next_at_ns, f.expires_ns));
         self.forwards.insert(id, ForwardRecord::V1(f));
     }
 
@@ -1057,10 +1041,6 @@ impl ForwardRecord {
 /// The `str` bytes a forward counts against the byte cap: none for a CancelTx frame.
 pub(crate) fn forward_bytes(f: &ForwardV1) -> usize {
     frame_fields(&f.frame)[2].len()
-}
-
-pub(crate) fn forward_peer_key(peer: &str, id: u64) -> String {
-    format!("{peer} {id:020}")
 }
 
 fn local_domain_name(domain: &str) -> String {

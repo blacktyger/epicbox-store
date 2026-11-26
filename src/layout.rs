@@ -40,28 +40,9 @@ pub const TOMBSTONES: MemoryId = MemoryId::new(9);
 pub const TXLINKS: MemoryId = MemoryId::new(10);
 /// Front-end change log: sequence number → `ChangeRecord`, puts and removals by every writer.
 pub const FE_LOG: MemoryId = MemoryId::new(11);
-/// Dedupe of waiting messages: SHA-256 of queue, sender key, `str` and signature, each length
-/// prefixed as Epicmail's SQLite store hashes them → id.
-pub const DEDUPE: MemoryId = MemoryId::new(12);
-/// `"<queue> <sender key>"` → waiting messages from that sender in that queue.
-pub const SENDER_COUNTS: MemoryId = MemoryId::new(13);
-/// `"<txid> <queue> <id, 20 digits>"`: the waiting messages of each transaction.
-pub const TXID_INDEX: MemoryId = MemoryId::new(14);
-/// `"<receiver> <created ns, 20 digits> <txid>"`: tombstones the receiver has not acknowledged.
-pub const PENDING_CANCELS: MemoryId = MemoryId::new(15);
-/// `"<first slate ns, 20 digits> <txid>"`: transactions with no slate from the other party yet.
-pub const UNANSWERED: MemoryId = MemoryId::new(16);
-/// `/v1` proof key → expiry ns: proofs used once.
-pub const USED_CHALLENGES: MemoryId = MemoryId::new(17);
-/// Dedupe of forwards: SHA-256 of peer (length prefixed) and frame → forward id.
-pub const FORWARD_DEDUPE: MemoryId = MemoryId::new(18);
-/// `"<peer> <id, 20 digits>"` → `(next attempt ns, expires ns)`: the forwards of each peer, in order.
-pub const FORWARD_PEERS: MemoryId = MemoryId::new(19);
-/// peer → number of forwards waiting for it.
-pub const FORWARD_PEER_COUNTS: MemoryId = MemoryId::new(20);
-/// `"<kind><expires ns, 20 digits> <key>"`: when tombstones (`t`), transaction links (`l`) and
-/// used `/v1` proofs (`c`) expire, so the sweep finds the due ones without a scan.
-pub const EXPIRIES: MemoryId = MemoryId::new(21);
+/// `IxKey` (a 1-byte tag, then the key) → `(u64, u64)`: the front-end's ten indexes in one map
+/// (`index.rs`). Ids 13 to 21 are unused.
+pub const INDEXES: MemoryId = MemoryId::new(12);
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct MetaV1 {
@@ -82,7 +63,7 @@ pub struct MetaV1 {
     pub max_bytes: Option<u64>,
     /// The sequence of `FE_LOG`, bumped on every put and removal.
     pub fe_seq: Option<u64>,
-    /// The version of the indexes at ids 12 to 21. `None`: not built yet (a store from before
+    /// The version of the indexes at id 12. `None`: not built yet (a store from before
     /// api_version 1); `State::open` builds them from the messages and forwards.
     pub indexes: Option<u32>,
 }
