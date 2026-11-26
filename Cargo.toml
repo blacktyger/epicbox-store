@@ -1,6 +1,6 @@
 [package]
 name = "epicbox-store"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/blacktyger/epicbox-store"
@@ -19,6 +19,7 @@ sha2 = { version = "0.11", default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 ic-cdk-timers = "1.0.1"
 ic-stable-structures = "0.7"
+epicmail-core = { path = "../../epicmail/crates/epicmail-core", default-features = false, features = ["k256"] }
 
 [profile.release]
 opt-level = "s"

@@ -365,15 +365,26 @@ dependencies = [
 
 [[package]]
 name = "epicbox-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bs58",
  "candid",
+ "epicmail-core",
  "ic-cdk",
  "ic-cdk-timers",
  "ic-stable-structures",
  "k256",
  "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "epicmail-core"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "k256",
  "serde_json",
  "sha2 0.11.1",
 ]
