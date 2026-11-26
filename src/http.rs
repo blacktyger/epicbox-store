@@ -15,7 +15,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::store::{CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, SignedMade, SignedPull, State, TTL_NS};
+use crate::store::{
+    CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, Route, SignedMade, SignedPull, State, TTL_NS, check_made,
+};
 
 pub const PROTOCOL: &str = "epicbox-https/0.1";
 pub const MAX_MAILBOXES_PER_PULL: usize = 64;
@@ -106,6 +108,32 @@ pub fn update(state: &mut State, req: &Request, now_ns: u64) -> Response {
         ("POST", "/v1/post") => post(state, req.body, now_ns),
         ("POST", "/v1/made") => made(state, req.body, now_ns),
         _ => Response::error(404, "not found"),
+    }
+}
+
+/// The ingress filter for `update`: the checks `post` and `made` run, without changing anything.
+/// A post must pass `State::check_post`; an acknowledgement needs at least one signature that
+/// verifies among the acks `made` reads.
+pub fn inspect(state: &State, req: &Request, now_ns: u64) -> Result<(), String> {
+    match (req.method, path(req.url)) {
+        ("POST", "/v1/post") => {
+            let b = serde_json::from_slice::<PostBody>(req.body).map_err(|e| e.to_string())?;
+            let slate = PostSlate { from: b.from, to: b.to, str: b.str, signature: b.signature };
+            state.check_post(&slate, Route::Https, now_ns).map(drop)
+        }
+        ("POST", "/v1/made") => {
+            let b = serde_json::from_slice::<MadeBody>(req.body).map_err(|e| e.to_string())?;
+            let signed = b.acks.iter().take(MAX_PULL as usize).any(|ack| {
+                let made = SignedMade {
+                    address: b.address.clone(),
+                    epicboxmsgid: ack.id.clone(),
+                    signature: ack.signature.clone(),
+                };
+                check_made(&made).is_ok()
+            });
+            if signed { Ok(()) } else { Err("no ack carries a valid signature".into()) }
+        }
+        (method, path) => Err(format!("no update for {method} {path}")),
     }
 }
 
@@ -202,7 +230,7 @@ fn made(state: &mut State, body: &[u8], now_ns: u64) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use k256::ecdsa::signature::Signer;
     use k256::ecdsa::{Signature, SigningKey};
@@ -210,17 +238,17 @@ mod tests {
 
     const T0: u64 = 1_800_000_000 * 1_000_000_000;
 
-    fn key(n: u8) -> SigningKey {
+    pub(crate) fn key(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32].into()).unwrap()
     }
-    fn address(k: &SigningKey) -> String {
+    pub(crate) fn address(k: &SigningKey) -> String {
         let mut p = vec![0x01, 0x00];
         p.extend_from_slice(k.verifying_key().to_sec1_point(true).as_bytes());
         let c = Sha256::digest(Sha256::digest(&p));
         p.extend_from_slice(&c[..4]);
         bs58::encode(p).into_string()
     }
-    fn sign(k: &SigningKey, text: &str) -> String {
+    pub(crate) fn sign(k: &SigningKey, text: &str) -> String {
         let s: Signature = k.sign(text.as_bytes());
         s.normalize_s().to_der().as_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -287,6 +315,23 @@ mod tests {
         }
         // The per-mailbox caps stop it first (20 pending per sender), the hourly limit after.
         assert_eq!(last, 429);
+    }
+
+    #[test]
+    fn https_posts_to_other_relays_are_refused() {
+        let (alice, bob) = (key(1), key(2));
+        let mut s = State::default();
+        s.local_domains.insert("icpepicbox.btlabs.uk:443".into());
+        let str = format!(
+            r#"{{"destination":{{"public_key":"{}","domain":"epicbox.epiccash.com","port":443}},"encrypted_message":"00","salt":"01","nonce":"02"}}"#,
+            address(&bob)
+        );
+        let body = json!({"from": address(&alice), "to": address(&bob), "str": str, "signature": sign(&alice, &str)})
+            .to_string();
+        let r = req("POST", "/v1/post", body.as_bytes());
+        assert!(inspect(&s, &r, T0).unwrap_err().contains("own domains"));
+        assert_eq!(update(&mut s, &r, T0).status, 400);
+        assert!(s.messages.is_empty() && s.outbound.is_empty());
     }
 
     #[test]

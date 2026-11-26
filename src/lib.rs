@@ -10,6 +10,7 @@
 //! `Made` or 7 days.
 
 pub mod http;
+pub mod inspect;
 pub mod store;
 
 use std::cell::RefCell;
@@ -143,7 +144,7 @@ fn stats() -> StatsView {
 }
 
 #[derive(candid::CandidType, serde::Deserialize)]
-struct HttpRequest {
+pub struct HttpRequest {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -227,6 +228,17 @@ fn set_operators(operators: Vec<Principal>) -> Result<(), String> {
 #[ic_cdk::query]
 fn operators() -> Vec<Principal> {
     STATE.with(|s| s.borrow().operators.iter().flatten().copied().collect())
+}
+
+/// Refuses ingress junk before the canister pays for it (`inspect.rs`).
+#[ic_cdk::inspect_message]
+fn inspect_message() {
+    let caller = inspect::Caller { who: caller(), controller: ic_cdk::api::is_controller(&caller()) };
+    let (method, arg) = (ic_cdk::api::msg_method_name(), ic_cdk::api::msg_arg_data());
+    match STATE.with(|s| inspect::inspect(&s.borrow(), &method, &arg, &caller, now_ns())) {
+        Ok(()) => ic_cdk::api::accept_message(),
+        Err(e) => ic_cdk::trap(format!("Refused: {e}")),
+    }
 }
 
 #[ic_cdk::pre_upgrade]

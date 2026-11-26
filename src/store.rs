@@ -391,6 +391,11 @@ impl State {
         if !local && checked.relay.starts_with(':') {
             return Err("Error parsing message string.".into());
         }
+        // Anyone may post over HTTPS, so forwarding for them would let anyone send mail to other
+        // relays at this canister's cost. Posters (front-ends) still forward through `post`.
+        if !local && route == Route::Https {
+            return Err(format!("This relay keeps mail for its own domains only; post to {} instead.", checked.relay));
+        }
         let pending: Vec<&Stored> = self
             .queues
             .get(&checked.queue)
@@ -529,7 +534,7 @@ impl State {
         Ok(())
     }
 
-    fn owned_key(&self, address: &str, caller: Principal) -> Result<Key, String> {
+    pub fn owned_key(&self, address: &str, caller: Principal) -> Result<Key, String> {
         let key = decode_key(address)?;
         if self.owners.get(&key.text) != Some(&caller) {
             return Err("Not the owner of this address.".into());
