@@ -15,9 +15,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::store::{
-    CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, SignedMade, SignedPull, State, TTL_NS,
-};
+use crate::store::{CHALLENGE_WINDOW_S, MAX_PULL, MAX_STR, PostSlate, SignedMade, SignedPull, State, TTL_NS};
 
 pub const PROTOCOL: &str = "epicbox-https/0.1";
 pub const MAX_MAILBOXES_PER_PULL: usize = 64;
@@ -191,7 +189,8 @@ fn made(state: &mut State, body: &[u8], now_ns: u64) -> Response {
     let mut done = 0u32;
     let mut refused = 0u32;
     for ack in b.acks.iter().take(MAX_PULL as usize) {
-        let made = SignedMade { address: b.address.clone(), epicboxmsgid: ack.id.clone(), signature: ack.signature.clone() };
+        let made =
+            SignedMade { address: b.address.clone(), epicboxmsgid: ack.id.clone(), signature: ack.signature.clone() };
         let before = state.counters.made;
         match state.made_signed(&made, now_ns) {
             Ok(()) if state.counters.made > before => done += 1,
@@ -237,7 +236,10 @@ mod tests {
         let (alice, bob) = (key(1), key(2));
         let mut s = State::default();
         s.local_domains.insert("icpepicbox.btlabs.uk:443".into());
-        let str = format!(r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"00","salt":"01","nonce":"02"}}"#, address(&bob));
+        let str = format!(
+            r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"00","salt":"01","nonce":"02"}}"#,
+            address(&bob)
+        );
         let body = json!({"from": format!("{}@icpepicbox.btlabs.uk", address(&alice)), "to": format!("{}@icpepicbox.btlabs.uk", address(&bob)), "str": str, "signature": sign(&alice, &str)}).to_string();
 
         // The query half asks for an upgrade; the update half posts.
@@ -253,7 +255,8 @@ mod tests {
         let pull = json!({"mailboxes": [
             {"address": address(&bob), "challenge": challenge, "signature": sign(&bob, &challenge)},
             {"address": address(&alice), "challenge": challenge, "signature": sign(&bob, &challenge)},
-        ]}).to_string();
+        ]})
+        .to_string();
         let r = query(&s, &req("POST", "/v1/pull", pull.as_bytes()), T0);
         assert!(!r.upgrade);
         let v = json_of(&r);
@@ -273,8 +276,13 @@ mod tests {
         let mut s = State::default();
         let mut last = 0;
         for i in 0..(HTTP_POSTS_PER_HOUR + 1) {
-            let str = format!(r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"{i:04x}","salt":"01","nonce":"02"}}"#, address(&bob));
-            let body = json!({"from": address(&alice), "to": address(&bob), "str": str, "signature": sign(&alice, &str)}).to_string();
+            let str = format!(
+                r#"{{"destination":{{"public_key":"{}","domain":"icpepicbox.btlabs.uk","port":443}},"encrypted_message":"{i:04x}","salt":"01","nonce":"02"}}"#,
+                address(&bob)
+            );
+            let body =
+                json!({"from": address(&alice), "to": address(&bob), "str": str, "signature": sign(&alice, &str)})
+                    .to_string();
             last = update(&mut s, &req("POST", "/v1/post", body.as_bytes()), T0).status;
         }
         // The per-mailbox caps stop it first (20 pending per sender), the hourly limit after.

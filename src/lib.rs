@@ -15,9 +15,7 @@ pub mod store;
 use std::cell::RefCell;
 
 use candid::Principal;
-use store::{
-    Delivery, ForwardFailure, Outbound, OwnerPull, PostSlate, SignedMade, SignedPull, State, StatsView,
-};
+use store::{Delivery, ForwardFailure, Outbound, OwnerPull, PostSlate, SignedMade, SignedPull, State, StatsView};
 
 fn require_poster() -> Result<(), String> {
     let who = caller();

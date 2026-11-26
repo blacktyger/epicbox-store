@@ -201,10 +201,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || text.len() > 2 * 80 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 /// ECDSA over secp256k1 of SHA-256 of the UTF-8 text, DER hex. High-S signatures are refused,
@@ -225,10 +222,8 @@ fn destination(str: &str) -> Result<(Key, String), String> {
     let value: serde_json::Value =
         serde_json::from_str(str).map_err(|_| "Error parsing message string.".to_string())?;
     let dest = value.get("destination").ok_or_else(|| "Error parsing message string.".to_string())?;
-    let key = dest
-        .get("public_key")
-        .and_then(|k| k.as_str())
-        .ok_or_else(|| "Error parsing message string.".to_string())?;
+    let key =
+        dest.get("public_key").and_then(|k| k.as_str()).ok_or_else(|| "Error parsing message string.".to_string())?;
     let domain = dest.get("domain").and_then(|d| d.as_str()).unwrap_or_default();
     let port = dest.get("port").and_then(|p| p.as_u64());
     Ok((decode_key(key)?, relay_name(domain, port)))
@@ -643,12 +638,7 @@ mod tests {
         let (alice, bob, eve) = (signing(1), signing(2), signing(3));
         let mut s = State::default();
         let str = message(&address(&bob));
-        let forged = PostSlate {
-            from: address(&alice),
-            to: address(&bob),
-            signature: sign(&eve, &str),
-            str,
-        };
+        let forged = PostSlate { from: address(&alice), to: address(&bob), signature: sign(&eve, &str), str };
         assert!(s.post(forged, Principal::anonymous(), T0).is_err());
         let id = post(&mut s, &alice, &address(&bob), T0).unwrap();
         let bad_made = SignedMade { address: address(&bob), signature: sign(&eve, &id), epicboxmsgid: id };
@@ -676,7 +666,14 @@ mod tests {
         assert_eq!(s.counters.expired, 1);
     }
 
-    fn post_to(state: &mut State, from: &SigningKey, to: &str, domain: &str, port: u16, now: u64) -> Result<String, String> {
+    fn post_to(
+        state: &mut State,
+        from: &SigningKey,
+        to: &str,
+        domain: &str,
+        port: u16,
+        now: u64,
+    ) -> Result<String, String> {
         let str = format!(
             r#"{{"destination":{{"public_key":"{to}","domain":"{domain}","port":{port}}},"encrypted_message":"00","salt":"0000000000000000","nonce":"000000000000000000000000"}}"#
         );
@@ -763,15 +760,15 @@ mod tests {
 
     #[test]
     fn operators_remove_only_their_own_posters() {
-        let (op, op2, ctl) = (Principal::from_slice(&[1; 10]), Principal::from_slice(&[2; 10]), Principal::from_slice(&[3; 10]));
+        let (op, op2, ctl) =
+            (Principal::from_slice(&[1; 10]), Principal::from_slice(&[2; 10]), Principal::from_slice(&[3; 10]));
         let (mine, theirs, old, by_ctl) = (
             Principal::from_slice(&[11; 10]),
             Principal::from_slice(&[12; 10]),
             Principal::from_slice(&[13; 10]),
             Principal::from_slice(&[14; 10]),
         );
-        let mut s = State::default();
-        s.operators = Some([op, op2].into_iter().collect());
+        let mut s = State { operators: Some([op, op2].into_iter().collect()), ..Default::default() };
         s.posters.insert(old); // no adder recorded, like every poster before this rule
         s.add_poster(mine, &op, false);
         s.add_poster(theirs, &op2, false);
@@ -883,7 +880,15 @@ mod tests {
             }
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let Some(input) = v["inputs"]["text"].as_str().or(v["inputs"]["address"].as_str()) else { continue };
-            let key_level = ["_checksum.", "_hex_key.", "_long_key.", "_short_key.", "_non_base58_character.", "_invalid_empty.", "_leading_space."];
+            let key_level = [
+                "_checksum.",
+                "_hex_key.",
+                "_long_key.",
+                "_short_key.",
+                "_non_base58_character.",
+                "_invalid_empty.",
+                "_leading_space.",
+            ];
             if name.starts_with("address_invalid_") {
                 if key_level.iter().any(|k| name.contains(k)) {
                     assert!(decode_key(input).is_err(), "{name} should fail");
