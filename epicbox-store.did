@@ -46,7 +46,9 @@ service : {
   pull_owned : (OwnerPull) -> (variant { Ok : vec Delivery; Err : text }) query;
   made_owned : (address : text, ids : vec text) -> (variant { Ok : nat32; Err : text });
   stats : () -> (StatsView) query;
+  // Controllers or operators. An operator is recorded as the adder of a poster that was not listed yet.
   add_poster : (principal) -> (variant { Ok; Err : text });
+  // A controller removes any poster; an operator only the posters it added itself.
   remove_poster : (principal) -> (variant { Ok; Err : text });
   posters : () -> (vec principal) query;
   add_local_domain : (domain : text) -> (variant { Ok : text; Err : text });

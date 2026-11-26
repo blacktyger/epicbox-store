@@ -140,9 +140,12 @@ pub struct State {
     pub counters_extra: Option<CountersExtra>,
     /// HTTPS posts per sender key in the current hour: (window start, count).
     pub http_rate: Option<BTreeMap<String, (u64, u32)>>,
-    /// Principals allowed the routine, additive settings: adding a poster or a local domain.
-    /// Removing either, and changing this list, stay with the controllers.
+    /// Principals allowed the routine settings: adding a poster or a local domain, and removing
+    /// the posters they added themselves. Changing this list stays with the controllers.
     pub operators: Option<BTreeSet<Principal>>,
+    /// Poster to the operator who added it. Posters without an entry (older ones, and those a
+    /// controller added) can only be removed by a controller.
+    pub poster_added_by: Option<BTreeMap<Principal, Principal>>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default)]
@@ -522,6 +525,27 @@ impl State {
         is_controller || self.operators.as_ref().is_some_and(|o| o.contains(who))
     }
 
+    /// Adds a poster. An operator (not a controller) is recorded as its adder, unless the poster
+    /// was already on the list.
+    pub fn add_poster(&mut self, poster: Principal, who: &Principal, is_controller: bool) {
+        if self.posters.insert(poster) && !is_controller {
+            self.poster_added_by.get_or_insert_with(BTreeMap::new).insert(poster, *who);
+        }
+    }
+
+    /// Removes a poster: a controller any, an operator only one it added.
+    pub fn remove_poster(&mut self, poster: &Principal, who: &Principal, is_controller: bool) -> Result<(), String> {
+        let own = self.poster_added_by.as_ref().and_then(|m| m.get(poster)) == Some(who);
+        if !(is_controller || (own && self.may_operate(who, false))) {
+            return Err("controllers only, or the operator that added this poster".into());
+        }
+        self.posters.remove(poster);
+        if let Some(m) = self.poster_added_by.as_mut() {
+            m.remove(poster);
+        }
+        Ok(())
+    }
+
     /// Adds `domain` (as `host` or `host:port`) to the domains this store answers for.
     pub fn add_local_domain(&mut self, domain: &str) -> String {
         let name = match domain.rsplit_once(':') {
@@ -735,6 +759,83 @@ mod tests {
         assert_eq!(s.add_local_domain("Relay.Example.org"), "relay.example.org:443");
         assert_eq!(s.add_local_domain("relay.example.org:8443"), "relay.example.org:8443");
         assert_eq!(s.local_domains.len(), 2);
+    }
+
+    #[test]
+    fn operators_remove_only_their_own_posters() {
+        let (op, op2, ctl) = (Principal::from_slice(&[1; 10]), Principal::from_slice(&[2; 10]), Principal::from_slice(&[3; 10]));
+        let (mine, theirs, old, by_ctl) = (
+            Principal::from_slice(&[11; 10]),
+            Principal::from_slice(&[12; 10]),
+            Principal::from_slice(&[13; 10]),
+            Principal::from_slice(&[14; 10]),
+        );
+        let mut s = State::default();
+        s.operators = Some([op, op2].into_iter().collect());
+        s.posters.insert(old); // no adder recorded, like every poster before this rule
+        s.add_poster(mine, &op, false);
+        s.add_poster(theirs, &op2, false);
+        s.add_poster(by_ctl, &ctl, true);
+        s.add_poster(old, &op, false); // already listed: no claim on it
+        assert!(s.remove_poster(&theirs, &op, false).is_err());
+        assert!(s.remove_poster(&old, &op, false).is_err());
+        assert!(s.remove_poster(&by_ctl, &op, false).is_err());
+        assert!(s.remove_poster(&mine, &Principal::from_slice(&[9; 10]), false).is_err());
+        assert!(s.remove_poster(&mine, &op, false).is_ok());
+        assert!(!s.posters.contains(&mine));
+        assert!(!s.poster_added_by.as_ref().unwrap().contains_key(&mine));
+        // The controller removes any.
+        assert!(s.remove_poster(&theirs, &ctl, true).is_ok());
+        assert!(s.remove_poster(&old, &ctl, true).is_ok());
+        assert!(s.remove_poster(&by_ctl, &ctl, true).is_ok());
+        assert!(s.posters.is_empty());
+        // An operator dropped from the list loses its rights over what it added.
+        s.operators = Some([op2].into_iter().collect());
+        s.add_poster(mine, &op2, false);
+        s.operators = Some(BTreeSet::new());
+        assert!(s.remove_poster(&mine, &op2, false).is_err());
+    }
+
+    /// The state the installed version (24d14dd) saved has no `poster_added_by`; it must load.
+    #[test]
+    fn loads_state_saved_by_the_previous_version() {
+        #[derive(CandidType, Deserialize)]
+        struct Previous {
+            next_id: u64,
+            messages: BTreeMap<u64, Stored>,
+            queues: BTreeMap<String, BTreeSet<u64>>,
+            posters: BTreeSet<Principal>,
+            owners: BTreeMap<String, Principal>,
+            counters: Counters,
+            local_domains: BTreeSet<String>,
+            outbound: BTreeSet<u64>,
+            seen: Option<BTreeMap<String, (u64, u64)>>,
+            counters_extra: Option<CountersExtra>,
+            http_rate: Option<BTreeMap<String, (u64, u32)>>,
+            operators: Option<BTreeSet<Principal>>,
+        }
+        let (poster, op) = (Principal::from_slice(&[5; 10]), Principal::from_slice(&[6; 10]));
+        let old = Previous {
+            next_id: 7,
+            messages: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            posters: [poster].into_iter().collect(),
+            owners: BTreeMap::new(),
+            counters: Counters::default(),
+            local_domains: ["a.example:443".to_string()].into_iter().collect(),
+            outbound: BTreeSet::new(),
+            seen: None,
+            counters_extra: None,
+            http_rate: None,
+            operators: Some([op].into_iter().collect()),
+        };
+        let bytes = candid::encode_one(&old).unwrap();
+        let mut s: State = candid::decode_one(&bytes).unwrap();
+        assert_eq!(s.next_id, 7);
+        assert!(s.posters.contains(&poster));
+        assert!(s.operators.as_ref().unwrap().contains(&op));
+        assert!(s.poster_added_by.is_none());
+        assert!(s.remove_poster(&poster, &op, false).is_err(), "pre-existing: controller only");
     }
 
     #[test]

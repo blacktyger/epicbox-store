@@ -74,7 +74,7 @@ fn require_controller() -> Result<(), String> {
     if ic_cdk::api::is_controller(&caller()) { Ok(()) } else { Err("controllers only".into()) }
 }
 
-/// Poster and domain changes (`add_poster`, `remove_poster`, `add_local_domain`): a controller or an operator.
+/// Additive settings (`add_poster`, `add_local_domain`): a controller or an operator.
 fn require_operator() -> Result<(), String> {
     let who = caller();
     let controller = ic_cdk::api::is_controller(&who);
@@ -193,15 +193,16 @@ fn http_request_update(req: HttpRequest) -> HttpResponse {
 #[ic_cdk::update]
 fn add_poster(p: Principal) -> Result<(), String> {
     require_operator()?;
-    STATE.with(|s| s.borrow_mut().posters.insert(p));
+    let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
+    STATE.with(|s| s.borrow_mut().add_poster(p, &who, controller));
     Ok(())
 }
 
+/// A controller removes any poster; an operator only the posters it added.
 #[ic_cdk::update]
 fn remove_poster(p: Principal) -> Result<(), String> {
-    require_operator()?;
-    STATE.with(|s| s.borrow_mut().posters.remove(&p));
-    Ok(())
+    let (who, controller) = (caller(), ic_cdk::api::is_controller(&caller()));
+    STATE.with(|s| s.borrow_mut().remove_poster(&p, &who, controller))
 }
 
 #[ic_cdk::query]
