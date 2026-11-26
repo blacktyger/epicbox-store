@@ -23,22 +23,33 @@ One `MemoryManager` over the canister's stable memory hands out these virtual me
 | 9 | `TOMBSTONES` | txid → `TombstoneRecord` | cancelled transactions: participants, receiver, acknowledged, peers told |
 | 10 | `TXLINKS` | txid → `TxLinkRecord` | participant keys, remote endpoints, the round trip, expiry |
 | 11 | `FE_LOG` | `u64` seq → `ChangeRecord` | front-end change log: puts and removals by every writer |
-| 12 | `DEDUPE` | SHA-256 → id | waiting messages by queue, sender key, `str` and signature |
-| 13 | `SENDER_COUNTS` | `"<queue> <sender>"` → `u64` | waiting messages per sender per mailbox |
-| 14 | `TXID_INDEX` | `"<txid> <queue> <id>"` | waiting messages of each transaction |
-| 15 | `PENDING_CANCELS` | `"<receiver> <created> <txid>"` | tombstones the receiver has not acknowledged |
-| 16 | `UNANSWERED` | `"<first slate ns> <txid>"` | transactions with no slate from the other party yet |
-| 17 | `USED_CHALLENGES` | proof key → expiry ns | `/v1` proofs used once (`fe_use_challenge`) |
-| 18 | `FORWARD_DEDUPE` | SHA-256 of peer and frame → id | forwards waiting, kept once |
-| 19 | `FORWARD_PEERS` | `"<peer> <id>"` → (next attempt ns, expires ns) | each peer's forwards in order |
-| 20 | `FORWARD_PEER_COUNTS` | peer → `u64` | forwards waiting per peer |
-| 21 | `EXPIRIES` | `"<t\|l\|c><expires ns> <key>"` | when tombstones, links and used proofs expire |
+| 12 | `INDEXES` | `IxKey` (1-byte tag, then the key) → (`u64`, `u64`) | the front-end's ten indexes, below |
 
-Ids 9 to 21 came with the front-end API (api_version 1, epicmail `docs/icp-mailbox.md` §7). Ids
-12 to 21 are indexes over the messages, forwards and transactions: they hold nothing the other
-maps do not, and `State::open` builds them when `MetaV1.indexes` is unset, which is the case
-the first time a store from before api_version 1 is opened. Numbers in keys are 20-digit
-zero-padded decimals, so text order is number order. New maps take the next free id. An id is
+Ids 9 to 12 came with the front-end API (api_version 1, epicmail `docs/icp-mailbox.md` §7). Ids
+13 to 21 are unused: this layout had a map per index there, never installed, and each empty map
+took an 8 MiB bucket.
+
+`INDEXES` holds ten indexes in one map (`src/index.rs`). The first byte of a key names the index
+and the rest is the key within it; text keys keep their order as bytes, so one tag's range walks
+one index in order. One-number indexes keep the number in the first `u64`, sets store (0, 0).
+
+| Tag | Index | Key → value | Holds |
+|-----|-------|-------------|-------|
+| 1 | dedupe | SHA-256 → id | waiting messages by queue, sender key, `str` and signature |
+| 2 | sender counts | `"<queue> <sender>"` → count | waiting messages per sender per mailbox |
+| 3 | txid | `"<txid> <queue> <id>"` | waiting messages of each transaction |
+| 4 | pending cancels | `"<receiver> <created> <txid>"` | tombstones the receiver has not acknowledged |
+| 5 | unanswered | `"<first slate ns> <txid>"` | transactions with no slate from the other party yet |
+| 6 | used challenges | proof key → expiry ns | `/v1` proofs used once (`fe_use_challenge`) |
+| 7 | forward dedupe | SHA-256 of peer and frame → id | forwards waiting, kept once |
+| 8 | forward peers | `"<peer> <id>"` → (next attempt ns, expires ns) | each peer's forwards in order |
+| 9 | forward peer counts | peer → count | forwards waiting per peer |
+| 10 | expiries | `"<t\|l\|c><expires ns> <key>"` | when tombstones, links and used proofs expire |
+
+The indexes hold nothing the other maps do not, and `State::open` builds them when
+`MetaV1.indexes` is unset, which is the case the first time a store from before api_version 1
+is opened. Numbers in keys are 20-digit zero-padded decimals, so text order is number order.
+New maps take the next free id. An id is
 never reused for a different map.
 
 `MESSAGES` and `FORWARDS` share one id space (`next_id`), so ids stay `icp<n>` and the ids that
@@ -126,7 +137,7 @@ A timer runs every hour and removes, in batches of 500:
 - dedupe digests past 7 days and HTTPS rate windows over an hour old, with a rolling cursor
   so each tick reads only one batch;
 - `FE_LOG` entries past 7 days, and the tombstones, transaction links and used proofs that
-  `EXPIRIES` names as due.
+  the expiries index names as due.
 
 There is no other timer: the front-end maps are pruned by this sweep and by the calls that write
 them.

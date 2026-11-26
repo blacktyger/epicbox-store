@@ -46,7 +46,11 @@ owner's signature over a fresh challenge, or acknowledge a message on the owner'
   - for operators (and controllers): `add_poster`, `add_local_domain`, and `remove_poster` for the posters that operator added;
   - for controllers only: `remove_poster` for any poster, `set_local_domains`, `set_operators`,
     `set_frontends`, `set_max_bytes`;
-  - `stats`, `version` (canister, epicmail-core and front-end API versions), `frontends`.
+  - `stats`, `version` (canister, epicmail-core and front-end API versions), `frontends`;
+  - for controllers and front-ends: `caller_counts`, the update calls per caller since the last
+    install or upgrade (caller, calls, last call ns). It lives on the heap and writes nothing to
+    stable memory; past 1000 callers, new ones count under `aaaaa-aa`. Queries that another
+    canister calls run replicated but keep no state, so they do not show here.
 
   `post` is open to approved front-ends and canisters (`posters`).
 - **HTTPS**, `epicbox-https/0.1`, on the raw gateway domain:
@@ -87,20 +91,23 @@ log. See `docs/STORAGE.md`.
 
 ### Cycles
 
-Measured under PocketIC (application subnet, 13 nodes) at commit 228f52b. Each figure includes
+Measured under PocketIC (application subnet, 13 nodes) at commit 6b79e4d. Each figure includes
 the ingress fee for the argument.
 
 | Call | Cycles |
 |---|---|
-| `fe_put`, local, 3 KiB | 27.5 M |
-| `fe_ack`, one id | 9.7 M |
-| `fe_cancel`, two mailboxes, one forward | 30.0 M |
-| `post`, 2 KiB | 25.5 M |
+| `fe_put`, local, 3 KiB | 27.4 M |
+| `fe_ack`, one id | 9.6 M |
+| `fe_cancel`, two mailboxes, one forward | 29.3 M |
+| `post`, 2 KiB | 25.4 M |
 
-Idle, with no calls, an empty store burns 178 M cycles an hour (4.3 B a day): the hourly sweep
-and the storage of 192 MB of memory. Each stable map takes an 8 MiB bucket even when empty, and
-the front-end API adds 13 of them. Before the API (a40b210) the figure was 2.4 B a day for
-81 MB; with the one-minute sweep of 838a33d it was 27 B a day.
+Counting the call in `caller_counts` adds about 3 k cycles to each update.
+
+Idle, with no calls, an empty store burns 124 M cycles an hour (3.0 B a day): the hourly sweep
+and the storage of 116 MB of memory. Each stable map takes an 8 MiB bucket even when empty, so
+the front-end's ten indexes share one map (`docs/STORAGE.md`); the API adds 4 maps in all.
+Before the API (a40b210) the figure was 2.4 B a day for 81 MB; with the one-minute sweep of
+838a33d it was 27 B a day.
 
 ## Build it yourself
 
