@@ -171,6 +171,8 @@ canister itself, and a stopped canister has none open while the code changes.
 
 An install is refused unless the canister holds enough cycles for it: on 2026-11-26 that was
 about 390 B, with 83 MB of memory. Check `Cycles:` in `icp canister status` and top up first.
+A snapshot counts as memory: with one of 75 MiB beside 83 MB of state, the install needed about
+460 B, 23 B more than the 437 B the canister held.
 
 ```sh
 icp canister install m6po5-ayaaa-aaaag-azikq-cai -e ic --mode upgrade \
