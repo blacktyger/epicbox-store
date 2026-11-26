@@ -30,6 +30,7 @@ pub struct Caller {
 pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns: u64) -> Result<(), String> {
     let poster = caller.controller || state.is_poster(&caller.who);
     let operator = state.may_operate(&caller.who, caller.controller);
+    let frontend = state.is_frontend(&caller.who);
     let bound = |max: usize| if arg.len() > max { Err(format!("argument over {max} bytes")) } else { Ok(()) };
     let gate = |ok: bool| if ok { Ok(()) } else { Err("Unauthorized.".to_string()) };
     match method {
@@ -66,6 +67,27 @@ pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns:
             bound(MAX_SMALL_ARG)?;
             gate(operator)
         }
+        "fe_put" | "fe_put_forward" => {
+            bound(MAX_POST_ARG)?;
+            gate(frontend)
+        }
+        "fe_cancel" => {
+            bound(MAX_POST_ARG)?;
+            gate(frontend)
+        }
+        "fe_ack" | "fe_forward_results" | "fe_ack_cancel" | "fe_use_challenge" => {
+            bound(MAX_LIST_ARG)?;
+            gate(frontend)
+        }
+        "fe_snapshot" | "fe_changes" | "fe_fetch" | "fe_forward_peers_due" | "fe_forwards_due" | "fe_tx_info"
+        | "fe_pending_cancels" | "fe_stats" | "fe_unanswered" => {
+            bound(MAX_LIST_ARG)?;
+            gate(frontend)
+        }
+        "set_frontends" | "set_max_bytes" => {
+            bound(MAX_LIST_ARG)?;
+            gate(caller.controller)
+        }
         "set_operators" | "set_local_domains" => {
             bound(MAX_LIST_ARG)?;
             gate(caller.controller)
@@ -73,7 +95,7 @@ pub fn inspect(state: &State, method: &str, arg: &[u8], caller: &Caller, now_ns:
         // Queries sent as updates go through consensus at the canister's cost. Front-ends may
         // want that for a certified answer; anyone else should send a query.
         "pull" | "pull_many" | "pull_owned" | "pull_outbound" | "changes_since" | "stats" | "posters" | "operators"
-        | "http_request" => {
+        | "http_request" | "version" | "frontends" => {
             bound(MAX_LIST_ARG)?;
             gate(poster)
         }
@@ -113,7 +135,7 @@ mod tests {
         let forged = Encode!(&slate("00", 3)).unwrap();
         assert!(inspect(&s, "post", &forged, &poster, T0).unwrap_err().contains("signature"));
         let big = Encode!(&slate(&"0".repeat(MAX_STR), 1)).unwrap();
-        assert_eq!(inspect(&s, "post", &big, &poster, T0).unwrap_err(), "Message too large.");
+        assert_eq!(inspect(&s, "post", &big, &poster, T0).unwrap_err(), "Slate is larger than 131072 bytes.");
         let huge = vec![0; MAX_POST_ARG + 1];
         assert!(inspect(&s, "post", &huge, &poster, T0).unwrap_err().contains("over"));
         assert!(inspect(&s, "post", b"junk", &poster, T0).is_err());

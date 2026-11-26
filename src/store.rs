@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use candid::{CandidType, Deserialize, Principal};
 use ic_stable_structures::memory_manager::{MemoryManager, VirtualMemory};
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, StableCell, Storable};
-use k256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-use k256::elliptic_curve::scalar::IsHigh;
+use epicmail_core::address::parse_address;
+use epicmail_core::post::{PostReq, check_envelope, route};
+use epicmail_core::{refusal, sig, tx};
 use sha2::{Digest, Sha256};
 
 use crate::layout::{
-    self, ForwardKind, ForwardRecord, ForwardV1, MessageRecord, MessageV1, MetaRecord, MetaV1, QueueKey, Stamp,
+    self, ChangeRecord, ForwardKind, ForwardRecord, ForwardV1, MessageRecord, MessageV1, MetaRecord, MetaV1, QueueKey,
+    Stamp, TombstoneRecord, TxLinkRecord,
 };
 
 /// Messages live 7 days, the retention Epicbox relays use.
@@ -33,8 +35,8 @@ pub const REPLY_BYTES: usize = 1536 * 1024;
 /// The most change-log entries one `changes_since` reads.
 pub const MAX_CHANGES: usize = 1000;
 
-const MAINNET: [u8; 2] = [0x01, 0x00];
-const FLOONET: [u8; 2] = [0x01, 0x88];
+/// The store byte cap until a controller sets one: `str` bytes of messages and forwards held.
+pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PostSlate {
@@ -176,20 +178,34 @@ pub struct CheckedSlate {
     pub relay: String,
 }
 
-/// The checks on a post that need no state: the size of `str`, the keys in `from` and `to`, the
-/// signature over `str` by the key in `from`, and the destination in `str`. Free of the canister,
-/// so front-ends can run the same code before they call the store.
+/// The checks on a post that need no state, by Epicmail's rules (`epicmail_core::post`): the size
+/// of `str`, the addresses in `from` and `to`, the signature over `str` by the key in `from`, the
+/// 3.1.0 fields when `txid` is given, and the destination in `str`. The refusal texts are the
+/// stock relay's.
 pub fn check_slate(slate: &PostSlate) -> Result<CheckedSlate, String> {
-    if slate.str.len() > MAX_STR {
-        return Err("Message too large.".into());
-    }
-    let sender = decode_key(&slate.from)?;
-    decode_key(&slate.to)?;
-    if !signed_by(&sender, &slate.str, &slate.signature) {
-        return Err("Error postslate signature.".into());
-    }
-    let (dest, relay) = destination(&slate.str)?;
-    Ok(CheckedSlate { sender, queue: dest.text, relay })
+    check_slate_tx(slate, None).map(|(checked, _)| checked)
+}
+
+/// `check_slate` with the 3.1.0 fields: `Some((txid, txidsig))` checks both, as a PostSlate frame
+/// carrying them is checked. Returns the txid and its signature when they passed.
+pub fn check_slate_tx(
+    slate: &PostSlate,
+    tx_fields: Option<(Option<String>, Option<String>)>,
+) -> Result<(CheckedSlate, Option<(String, String)>), String> {
+    let (txid, txidsig) = tx_fields.clone().unwrap_or_default();
+    let req = PostReq {
+        from: Some(slate.from.clone()),
+        to: Some(slate.to.clone()),
+        str_: Some(slate.str.clone()),
+        signature: Some(slate.signature.clone()),
+        txid: txid.map(serde_json::Value::String),
+        txidsig: txidsig.map(serde_json::Value::String),
+    };
+    let envelope = check_envelope(req, MAX_STR, tx_fields.is_some()).map_err(|r| r.text())?;
+    let dest = route(&envelope.body).map_err(|r| r.text())?;
+    let sender = key_of(&envelope.from.public_key).map_err(|_| refusal::wrong_address(&slate.from, &slate.to))?;
+    let tx = envelope.txid.zip(envelope.txidsig);
+    Ok((CheckedSlate { sender, queue: dest.dest_key, relay: format!("{}:{}", dest.dest_domain, dest.dest_port) }, tx))
 }
 
 /// An acknowledgement's check, which needs no state: the address key signed the message id.
@@ -244,66 +260,30 @@ pub fn relay_name(domain: &str, port: Option<u64>) -> String {
     format!("{domain}:{}", port.unwrap_or(443))
 }
 
-/// A decoded Epicbox key: its canonical base58 text and the compressed public key.
+/// A decoded Epicbox key: its base58 text (the queue name) and the public key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
     pub text: String,
-    pub sec1: [u8; 33],
+    pub public_key: sig::PublicKey,
 }
 
-/// Parses `[epicbox://]<base58 key>[@domain[:port]]`. Mainnet and floonet keys are both accepted;
-/// the version bytes stay part of the queue name, so the two never share a queue.
+/// Parses `[epicbox://]<base58 key>[@domain[:port]]` by Epicmail's grammar. Any 2 version bytes
+/// are accepted, as the stock relay accepts them; they stay part of the queue name, so mainnet and
+/// floonet keys never share a queue.
 pub fn decode_key(address: &str) -> Result<Key, String> {
-    let bare = address.strip_prefix("epicbox://").unwrap_or(address);
-    let key_text = bare.split('@').next().unwrap_or_default();
-    let raw = bs58::decode(key_text).into_vec().map_err(|_| "Wrong address format.".to_string())?;
-    if raw.len() != 2 + 33 + 4 {
-        return Err("Wrong address format.".into());
-    }
-    let (payload, check) = raw.split_at(35);
-    let digest = Sha256::digest(Sha256::digest(payload));
-    if digest[..4] != *check {
-        return Err("Wrong address format.".into());
-    }
-    if payload[..2] != MAINNET && payload[..2] != FLOONET {
-        return Err("Wrong address format.".into());
-    }
-    let mut sec1 = [0u8; 33];
-    sec1.copy_from_slice(&payload[2..]);
-    VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| "Wrong address format.".to_string())?;
-    Ok(Key { text: bs58::encode(&raw).into_string(), sec1 })
+    let parsed = parse_address(address).map_err(|_| "Wrong address format.".to_string())?;
+    key_of(&parsed.public_key)
 }
 
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || text.len() > 2 * 80 {
-        return None;
-    }
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
+fn key_of(text: &str) -> Result<Key, String> {
+    let public_key = sig::parse_public_key(text).map_err(|_| "Wrong address format.".to_string())?;
+    Ok(Key { text: text.to_string(), public_key })
 }
 
-/// ECDSA over secp256k1 of SHA-256 of the UTF-8 text, DER hex. High-S signatures are refused,
-/// as libsecp256k1 (and so the public relay and every wallet) refuses them.
+/// ECDSA over secp256k1 of SHA-256 of the UTF-8 text, DER hex, low-S only, with the hex decoded as
+/// the stock relay decodes it (`epicmail_core::sig`).
 pub fn signed_by(key: &Key, text: &str, signature_hex: &str) -> bool {
-    let Some(der) = hex_decode(signature_hex) else { return false };
-    let Ok(signature) = Signature::from_der(&der) else { return false };
-    if bool::from(signature.s().is_high()) {
-        return false;
-    }
-    let Ok(verifying) = VerifyingKey::from_sec1_bytes(&key.sec1) else { return false };
-    verifying.verify(text.as_bytes(), &signature).is_ok()
-}
-
-/// Where a post goes: the key in `str.destination.public_key` and the relay named by
-/// `str.destination.domain` and `port`, as the public relay routes it.
-fn destination(str: &str) -> Result<(Key, String), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(str).map_err(|_| "Error parsing message string.".to_string())?;
-    let dest = value.get("destination").ok_or_else(|| "Error parsing message string.".to_string())?;
-    let key =
-        dest.get("public_key").and_then(|k| k.as_str()).ok_or_else(|| "Error parsing message string.".to_string())?;
-    let domain = dest.get("domain").and_then(|d| d.as_str()).unwrap_or_default();
-    let port = dest.get("port").and_then(|p| p.as_u64());
-    Ok((decode_key(key)?, relay_name(domain, port)))
+    sig::verify_with_key(&key.public_key, text, signature_hex).is_ok()
 }
 
 fn challenge_fresh(challenge: &str, now_ns: u64) -> bool {
@@ -322,7 +302,7 @@ fn challenge_fresh(challenge: &str, now_ns: u64) -> bool {
     secs <= now + 60 && now.saturating_sub(secs) <= CHALLENGE_WINDOW_S
 }
 
-fn id_text(id: u64) -> String {
+pub(crate) fn id_text(id: u64) -> String {
     format!("icp{id}")
 }
 
@@ -330,21 +310,34 @@ fn id_parse(text: &str) -> Option<u64> {
     text.strip_prefix("icp")?.parse().ok()
 }
 
-type Mem = VirtualMemory<DefaultMemoryImpl>;
+pub(crate) type Mem = VirtualMemory<DefaultMemoryImpl>;
 
 /// The store, kept in stable memory (`layout.rs`, docs/STORAGE.md). The heap holds only a copy of
 /// the meta record and the sweep cursors, so an upgrade copies nothing.
 pub struct State {
-    meta: MetaV1,
+    pub(crate) meta: MetaV1,
     meta_cell: StableCell<MetaRecord, Mem>,
-    messages: StableBTreeMap<u64, MessageRecord, Mem>,
-    forwards: StableBTreeMap<u64, ForwardRecord, Mem>,
-    queue_index: StableBTreeMap<QueueKey, Stamp, Mem>,
-    queue_sizes: StableBTreeMap<String, u64, Mem>,
+    pub(crate) messages: StableBTreeMap<u64, MessageRecord, Mem>,
+    pub(crate) forwards: StableBTreeMap<u64, ForwardRecord, Mem>,
+    pub(crate) queue_index: StableBTreeMap<QueueKey, Stamp, Mem>,
+    pub(crate) queue_sizes: StableBTreeMap<String, u64, Mem>,
     owners: StableBTreeMap<String, Principal, Mem>,
-    seen: StableBTreeMap<String, (u64, u64), Mem>,
+    pub(crate) seen: StableBTreeMap<String, (u64, u64), Mem>,
     http_rate: StableBTreeMap<String, (u64, u32), Mem>,
     changes: StableBTreeMap<u64, Stamp, Mem>,
+    pub(crate) tombstones: StableBTreeMap<String, TombstoneRecord, Mem>,
+    pub(crate) txlinks: StableBTreeMap<String, TxLinkRecord, Mem>,
+    pub(crate) fe_log: StableBTreeMap<u64, ChangeRecord, Mem>,
+    pub(crate) dedupe: StableBTreeMap<[u8; 32], u64, Mem>,
+    pub(crate) sender_counts: StableBTreeMap<String, u64, Mem>,
+    pub(crate) txid_index: StableBTreeMap<String, (), Mem>,
+    pub(crate) pending_cancels: StableBTreeMap<String, (), Mem>,
+    pub(crate) unanswered: StableBTreeMap<String, (), Mem>,
+    pub(crate) used_challenges: StableBTreeMap<String, u64, Mem>,
+    pub(crate) forward_dedupe: StableBTreeMap<[u8; 32], u64, Mem>,
+    pub(crate) forward_peers: StableBTreeMap<String, (u64, u64), Mem>,
+    pub(crate) forward_peer_counts: StableBTreeMap<String, u64, Mem>,
+    pub(crate) expiries: StableBTreeMap<String, (), Mem>,
     /// Where the rolling sweeps of `seen` and `http_rate` go on; not kept across upgrades.
     seen_cursor: Option<String>,
     rate_cursor: Option<String>,
@@ -357,7 +350,7 @@ impl Default for State {
     }
 }
 
-fn live(posted_ns: u64, now_ns: u64) -> bool {
+pub(crate) fn live(posted_ns: u64, now_ns: u64) -> bool {
     now_ns.saturating_sub(posted_ns) < TTL_NS
 }
 
@@ -374,13 +367,13 @@ fn forward_frame(slate: &PostSlate) -> String {
 }
 
 /// `from`, `to`, `str` and `signature` of a forward frame.
-fn frame_fields(frame: &str) -> [String; 4] {
+pub(crate) fn frame_fields(frame: &str) -> [String; 4] {
     let v: serde_json::Value = serde_json::from_str(frame).unwrap_or_default();
     ["from", "to", "str", "signature"].map(|k| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string())
 }
 
 /// What a delivery adds to a reply, beyond its `str`, `from` and `signature`.
-const DELIVERY_OVERHEAD: usize = 64;
+pub(crate) const DELIVERY_OVERHEAD: usize = 64;
 
 impl State {
     /// Opens the store in `memory`, or creates it when `memory` holds no store yet.
@@ -388,7 +381,7 @@ impl State {
         let mm = MemoryManager::init(memory);
         let meta_cell = StableCell::init(mm.get(layout::META), MetaRecord::V1(MetaV1::default()));
         let MetaRecord::V1(meta) = meta_cell.get().clone();
-        Self {
+        let mut s = Self {
             meta,
             meta_cell,
             messages: StableBTreeMap::init(mm.get(layout::MESSAGES)),
@@ -399,9 +392,26 @@ impl State {
             seen: StableBTreeMap::init(mm.get(layout::SEEN)),
             http_rate: StableBTreeMap::init(mm.get(layout::HTTP_RATE)),
             changes: StableBTreeMap::init(mm.get(layout::CHANGES)),
+            tombstones: StableBTreeMap::init(mm.get(layout::TOMBSTONES)),
+            txlinks: StableBTreeMap::init(mm.get(layout::TXLINKS)),
+            fe_log: StableBTreeMap::init(mm.get(layout::FE_LOG)),
+            dedupe: StableBTreeMap::init(mm.get(layout::DEDUPE)),
+            sender_counts: StableBTreeMap::init(mm.get(layout::SENDER_COUNTS)),
+            txid_index: StableBTreeMap::init(mm.get(layout::TXID_INDEX)),
+            pending_cancels: StableBTreeMap::init(mm.get(layout::PENDING_CANCELS)),
+            unanswered: StableBTreeMap::init(mm.get(layout::UNANSWERED)),
+            used_challenges: StableBTreeMap::init(mm.get(layout::USED_CHALLENGES)),
+            forward_dedupe: StableBTreeMap::init(mm.get(layout::FORWARD_DEDUPE)),
+            forward_peers: StableBTreeMap::init(mm.get(layout::FORWARD_PEERS)),
+            forward_peer_counts: StableBTreeMap::init(mm.get(layout::FORWARD_PEER_COUNTS)),
+            expiries: StableBTreeMap::init(mm.get(layout::EXPIRIES)),
             seen_cursor: None,
             rate_cursor: None,
+        };
+        if s.meta.indexes.is_none() {
+            s.build_indexes();
         }
+        s
     }
 
     /// Builds the store in `memory` from the state the heap version (up to ad7d370) saved. The
@@ -418,6 +428,8 @@ impl State {
             counters: legacy.counters,
             duplicates: legacy.counters_extra.map_or(0, |c| c.duplicates),
             bytes: 0,
+            indexes: s.meta.indexes,
+            ..MetaV1::default()
         };
         for (id, m) in legacy.messages {
             let expires_ns = m.posted_ns.saturating_add(TTL_NS);
@@ -436,8 +448,8 @@ impl State {
                             created_ns: m.posted_ns,
                             expires_ns,
                             poster: m.poster,
+                            last_error: None,
                         },
-                        slate.str.len(),
                     );
                 }
                 None => s.insert_message(
@@ -472,16 +484,19 @@ impl State {
         s
     }
 
-    fn save(&mut self) {
+    pub(crate) fn save(&mut self) {
         self.meta_cell.set(MetaRecord::V1(self.meta.clone()));
     }
 
-    fn queue_range(queue: &str) -> std::ops::RangeInclusive<QueueKey> {
+    pub(crate) fn queue_range(queue: &str) -> std::ops::RangeInclusive<QueueKey> {
         QueueKey { queue: queue.to_string(), id: 0 }..=QueueKey { queue: queue.to_string(), id: u64::MAX }
     }
 
-    /// Puts a message in its queue and logs the change. The caller saves the meta record.
-    fn insert_message(&mut self, id: u64, m: MessageV1) {
+    /// Puts a message in its queue and logs the change. Every writer stores a message through
+    /// here, so the indexes and both change logs see it. The caller saves the meta record.
+    pub(crate) fn insert_message(&mut self, id: u64, m: MessageV1) {
+        self.index_message(id, &m);
+        self.log_change(m.posted_ns, layout::LoggedChange::Put(crate::frontend::logged_put(id, &m)));
         let queue = m.queue.clone();
         self.queue_index
             .insert(QueueKey { queue: queue.clone(), id }, Stamp { at: m.posted_ns, text: m.sender.clone() });
@@ -493,21 +508,33 @@ impl State {
         self.messages.insert(id, MessageRecord::V1(m));
     }
 
-    fn insert_forward(&mut self, id: u64, f: ForwardV1, str_len: usize) {
-        self.meta.bytes += str_len as u64;
+    /// Queues a forward. Every writer queues one through here. The caller saves the meta record.
+    pub(crate) fn insert_forward(&mut self, id: u64, f: ForwardV1) {
+        self.meta.bytes += forward_bytes(&f) as u64;
+        self.index_forward(id, &f);
         self.forwards.insert(id, ForwardRecord::V1(f));
     }
 
-    fn message(&self, id: u64) -> Option<MessageV1> {
+    /// Writes back a forward that is already queued, with a new schedule or attempt count.
+    pub(crate) fn put_forward_row(&mut self, id: u64, f: ForwardV1) {
+        self.forward_peers.insert(forward_peer_key(&f.peer, id), (f.next_at_ns, f.expires_ns));
+        self.forwards.insert(id, ForwardRecord::V1(f));
+    }
+
+    pub(crate) fn message(&self, id: u64) -> Option<MessageV1> {
         self.messages.get(&id).map(|MessageRecord::V1(m)| m)
     }
 
-    fn forward(&self, id: u64) -> Option<ForwardV1> {
+    pub(crate) fn forward(&self, id: u64) -> Option<ForwardV1> {
         self.forwards.get(&id).map(|ForwardRecord::V1(f)| f)
     }
 
-    fn remove_message(&mut self, id: u64) -> Option<MessageV1> {
+    /// Takes a message out of its queue and logs the removal. Every writer removes one through
+    /// here. The caller saves the meta record.
+    pub(crate) fn remove_message(&mut self, id: u64, now_ns: u64) -> Option<MessageV1> {
         let MessageRecord::V1(m) = self.messages.remove(&id)?;
+        self.unindex_message(id, &m);
+        self.log_change(now_ns, layout::LoggedChange::Removed { queue: m.queue.clone(), id });
         self.queue_index.remove(&QueueKey { queue: m.queue.clone(), id });
         match self.queue_sizes.get(&m.queue).unwrap_or(0) {
             0 | 1 => self.queue_sizes.remove(&m.queue),
@@ -517,10 +544,10 @@ impl State {
         Some(m)
     }
 
-    fn remove_forward(&mut self, id: u64) -> Option<ForwardV1> {
+    pub(crate) fn remove_forward(&mut self, id: u64) -> Option<ForwardV1> {
         let ForwardRecord::V1(f) = self.forwards.remove(&id)?;
-        let [_, _, str, _] = frame_fields(&f.frame);
-        self.meta.bytes = self.meta.bytes.saturating_sub(str.len() as u64);
+        self.unindex_forward(id, &f);
+        self.meta.bytes = self.meta.bytes.saturating_sub(forward_bytes(&f) as u64);
         Some(f)
     }
 
@@ -559,7 +586,7 @@ impl State {
         for _ in 0..batch {
             match self.messages.first_key_value() {
                 Some((id, MessageRecord::V1(m))) if !live(m.posted_ns, now_ns) => {
-                    self.remove_message(id);
+                    self.remove_message(id, now_ns);
                     self.meta.counters.expired += 1;
                 }
                 _ => break,
@@ -591,6 +618,7 @@ impl State {
             self.http_rate.remove(&k);
         }
         self.rate_cursor = next;
+        self.sweep_frontend(now_ns, batch);
         self.save();
     }
 
@@ -610,39 +638,57 @@ impl State {
             return Ok((checked, Accepted::Duplicate(id)));
         }
         let local = self.meta.local_domains.is_empty() || self.meta.local_domains.contains(&checked.relay);
-        if !local && checked.relay.starts_with(':') {
-            return Err("Error parsing message string.".into());
-        }
         // Anyone may post over HTTPS, so forwarding for them would let anyone send mail to other
         // relays at this canister's cost. Posters (front-ends) still forward through `post`.
         if !local && route == Route::Https {
             return Err(format!("This relay keeps mail for its own domains only; post to {} instead.", checked.relay));
         }
-        let (mut pending, mut from_sender) = (0, 0);
+        let (mut pending, mut from_sender) = (0i64, 0i64);
         for e in self.queue_index.range(Self::queue_range(&checked.queue)) {
             let Stamp { at, text: sender } = e.value();
             if live(at, now_ns) {
                 pending += 1;
-                from_sender += usize::from(sender == checked.sender.text);
+                from_sender += i64::from(sender == checked.sender.text);
             }
         }
-        if pending >= MAX_PENDING_PER_QUEUE {
-            return Err("Mailbox full.".into());
+        match tx::cap_gate(pending, from_sender, MAX_PENDING_PER_QUEUE as u32, MAX_PENDING_PER_SENDER_AND_QUEUE as u32) {
+            Some(tx::CapRefusal::QueueFull) => return Err("Mailbox full.".into()),
+            Some(tx::CapRefusal::SenderCapped) => return Err("Too many pending messages from this sender.".into()),
+            None => {}
         }
-        if from_sender >= MAX_PENDING_PER_SENDER_AND_QUEUE {
-            return Err("Too many pending messages from this sender.".into());
+        if self.held_full(now_ns) {
+            return Err("Store full.".into());
         }
-        let held = self.held();
-        if held >= MAX_MESSAGES as u64 {
-            // Ids grow with time, so the expired ones are the first.
-            let expired =
-                self.messages.iter().take_while(|e| !live(MessageRecord::posted_ns(&e.value()), now_ns)).count()
-                    + self.forwards.iter().take_while(|e| now_ns >= ForwardRecord::expires_ns(&e.value())).count();
-            if held - expired as u64 >= MAX_MESSAGES as u64 {
-                return Err("Store full.".into());
-            }
+        if self.bytes_full(slate.str.len()) {
+            return Err(refusal::STORE_FULL.into());
         }
         Ok((checked, Accepted::New { local }))
+    }
+
+    /// Whether the store holds `MAX_MESSAGES` messages and forwards that have not expired.
+    pub(crate) fn held_full(&self, now_ns: u64) -> bool {
+        let held = self.held();
+        if held < MAX_MESSAGES as u64 {
+            return false;
+        }
+        // Ids grow with time, so the expired ones are the first.
+        let expired = self.messages.iter().take_while(|e| !live(MessageRecord::posted_ns(&e.value()), now_ns)).count()
+            + self.forwards.iter().take_while(|e| now_ns >= ForwardRecord::expires_ns(&e.value())).count();
+        held - expired as u64 >= MAX_MESSAGES as u64
+    }
+
+    /// Whether `len` more bytes would pass the byte cap.
+    pub(crate) fn bytes_full(&self, len: usize) -> bool {
+        self.meta.bytes.saturating_add(len as u64) > self.max_bytes()
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.meta.max_bytes.unwrap_or(DEFAULT_MAX_BYTES)
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.meta.max_bytes = Some(max_bytes);
+        self.save();
     }
 
     /// HTTPS posts taken from this sender key in its current hour.
@@ -737,8 +783,9 @@ impl State {
                 created_ns: now_ns,
                 expires_ns,
                 poster,
+                last_error: None,
             };
-            self.insert_forward(id, f, slate.str.len());
+            self.insert_forward(id, f);
         }
         self.seen.insert(digest, (id, now_ns));
         self.meta.counters.posted += 1;
@@ -775,12 +822,12 @@ impl State {
         Ok(self.pending(&key.text, limit, now_ns, budget))
     }
 
-    pub fn made_signed(&mut self, made: &SignedMade, _now_ns: u64) -> Result<(), String> {
+    pub fn made_signed(&mut self, made: &SignedMade, now_ns: u64) -> Result<(), String> {
         let key = check_made(made)?;
         let id = id_parse(&made.epicboxmsgid).ok_or("Unknown message id.")?;
         // Acknowledging something already gone is not an error: deliveries can repeat.
         if self.message(id).is_some_and(|m| m.queue == key.text) {
-            self.remove_message(id);
+            self.remove_message(id, now_ns);
             self.meta.counters.made += 1;
             self.save();
         }
@@ -812,13 +859,13 @@ impl State {
         address: &str,
         ids: &[String],
         caller: Principal,
-        _now_ns: u64,
+        now_ns: u64,
     ) -> Result<u32, String> {
         let key = self.owned_key(address, caller)?;
         let mut done = 0;
         for id in ids.iter().filter_map(|t| id_parse(t)) {
             if self.message(id).is_some_and(|m| m.queue == key.text) {
-                self.remove_message(id);
+                self.remove_message(id, now_ns);
                 self.meta.counters.made += 1;
                 done += 1;
             }
@@ -851,7 +898,8 @@ impl State {
                 break;
             }
             let ForwardRecord::V1(f) = e.value();
-            if f.next_at_ns > now_ns || now_ns >= f.expires_ns {
+            // CancelTx rows come from `fe_cancel`; their front-ends send them with `fe_forwards_due`.
+            if f.kind != ForwardKind::PostSlate || f.next_at_ns > now_ns || now_ns >= f.expires_ns {
                 continue;
             }
             let [from, to, str, signature] = frame_fields(&f.frame);
@@ -884,7 +932,8 @@ impl State {
                 dropped += 1;
             } else {
                 row.next_at_ns = now_ns + FORWARD_BACKOFF_NS * (1u64 << row.attempts.min(10));
-                self.forwards.insert(id, ForwardRecord::V1(row));
+                row.last_error = Some(f.error.chars().take(200).collect());
+                self.put_forward_row(id, row);
             }
         }
         self.save();
@@ -992,7 +1041,7 @@ impl State {
 }
 
 impl MessageRecord {
-    fn posted_ns(&self) -> u64 {
+    pub(crate) fn posted_ns(&self) -> u64 {
         let MessageRecord::V1(m) = self;
         m.posted_ns
     }
@@ -1003,6 +1052,15 @@ impl ForwardRecord {
         let ForwardRecord::V1(f) = self;
         f.expires_ns
     }
+}
+
+/// The `str` bytes a forward counts against the byte cap: none for a CancelTx frame.
+pub(crate) fn forward_bytes(f: &ForwardV1) -> usize {
+    frame_fields(&f.frame)[2].len()
+}
+
+pub(crate) fn forward_peer_key(peer: &str, id: u64) -> String {
+    format!("{peer} {id:020}")
 }
 
 fn local_domain_name(domain: &str) -> String {
@@ -1040,9 +1098,10 @@ fn rolling<V: Storable>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k256::ecdsa::SigningKey;
     use k256::ecdsa::signature::Signer;
+    use k256::ecdsa::{Signature, SigningKey};
 
+    const MAINNET: [u8; 2] = [0x01, 0x00];
     const T0: u64 = 1_800_000_000 * 1_000_000_000;
 
     fn signing(n: u8) -> SigningKey {
@@ -1336,7 +1395,7 @@ mod tests {
         let forged = PostSlate { signature: sign(&eve, &good.str), ..good.clone() };
         let big = PostSlate { str: "x".repeat(MAX_STR + 1), ..good.clone() };
         assert_eq!(check_slate(&forged).unwrap_err(), "Error postslate signature.");
-        assert_eq!(check_slate(&big).unwrap_err(), "Message too large.");
+        assert_eq!(check_slate(&big).unwrap_err(), "Slate is larger than 131072 bytes.");
         let checked = check_slate(&good).unwrap();
         assert_eq!(checked.queue, decode_key(&address(&bob)).unwrap().text);
         assert_eq!(checked.sender.text, decode_key(&address(&alice)).unwrap().text);

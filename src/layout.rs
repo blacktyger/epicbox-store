@@ -34,10 +34,34 @@ pub const SEEN: MemoryId = MemoryId::new(6);
 pub const HTTP_RATE: MemoryId = MemoryId::new(7);
 /// Change log: sequence number → `Stamp` (at ns, queue), one entry per message put in a local queue.
 pub const CHANGES: MemoryId = MemoryId::new(8);
-/// Reserved, no code yet: txid → participants, receiver, acknowledged, expiry.
+/// txid → `TombstoneRecord`: cancelled transactions, kept for the retention.
 pub const TOMBSTONES: MemoryId = MemoryId::new(9);
-/// Reserved, no code yet: txid → participant keys and their remote endpoints.
+/// txid → `TxLinkRecord`: participant keys, remote endpoints and the round trip of a transaction.
 pub const TXLINKS: MemoryId = MemoryId::new(10);
+/// Front-end change log: sequence number → `ChangeRecord`, puts and removals by every writer.
+pub const FE_LOG: MemoryId = MemoryId::new(11);
+/// Dedupe of waiting messages: SHA-256 of queue, sender key, `str` and signature, each length
+/// prefixed as Epicmail's SQLite store hashes them → id.
+pub const DEDUPE: MemoryId = MemoryId::new(12);
+/// `"<queue> <sender key>"` → waiting messages from that sender in that queue.
+pub const SENDER_COUNTS: MemoryId = MemoryId::new(13);
+/// `"<txid> <queue> <id, 20 digits>"`: the waiting messages of each transaction.
+pub const TXID_INDEX: MemoryId = MemoryId::new(14);
+/// `"<receiver> <created ns, 20 digits> <txid>"`: tombstones the receiver has not acknowledged.
+pub const PENDING_CANCELS: MemoryId = MemoryId::new(15);
+/// `"<first slate ns, 20 digits> <txid>"`: transactions with no slate from the other party yet.
+pub const UNANSWERED: MemoryId = MemoryId::new(16);
+/// `/v1` proof key → expiry ns: proofs used once.
+pub const USED_CHALLENGES: MemoryId = MemoryId::new(17);
+/// Dedupe of forwards: SHA-256 of peer (length prefixed) and frame → forward id.
+pub const FORWARD_DEDUPE: MemoryId = MemoryId::new(18);
+/// `"<peer> <id, 20 digits>"` → `(next attempt ns, expires ns)`: the forwards of each peer, in order.
+pub const FORWARD_PEERS: MemoryId = MemoryId::new(19);
+/// peer → number of forwards waiting for it.
+pub const FORWARD_PEER_COUNTS: MemoryId = MemoryId::new(20);
+/// `"<kind><expires ns, 20 digits> <key>"`: when tombstones (`t`), transaction links (`l`) and
+/// used `/v1` proofs (`c`) expire, so the sweep finds the due ones without a scan.
+pub const EXPIRIES: MemoryId = MemoryId::new(21);
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct MetaV1 {
@@ -52,6 +76,15 @@ pub struct MetaV1 {
     pub duplicates: u64,
     /// Sum of the `str` lengths of the messages and forwards held.
     pub bytes: u64,
+    /// Principals allowed the `fe_*` methods. Added in api_version 1.
+    pub frontends: Option<BTreeSet<Principal>>,
+    /// The store byte cap, counted against `bytes`. `None`: `DEFAULT_MAX_BYTES`.
+    pub max_bytes: Option<u64>,
+    /// The sequence of `FE_LOG`, bumped on every put and removal.
+    pub fe_seq: Option<u64>,
+    /// The version of the indexes at ids 12 to 21. `None`: not built yet (a store from before
+    /// api_version 1); `State::open` builds them from the messages and forwards.
+    pub indexes: Option<u32>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -102,6 +135,8 @@ pub struct ForwardV1 {
     pub created_ns: u64,
     pub expires_ns: u64,
     pub poster: Principal,
+    /// What the last failed or deferred attempt said.
+    pub last_error: Option<String>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -126,7 +161,71 @@ macro_rules! candid_storable {
     )*};
 }
 
-candid_storable!(MetaRecord, MessageRecord, ForwardRecord);
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub struct TombstoneV1 {
+    pub participants: Vec<String>,
+    pub receiver: Option<String>,
+    pub acknowledged: bool,
+    pub created_ns: u64,
+    /// The peers a CancelTx was queued for under this txid: each is queued once, ever.
+    pub cancel_peers: BTreeSet<String>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub enum TombstoneRecord {
+    V1(TombstoneV1),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct TxLinkV1 {
+    /// Participant keys, sorted.
+    pub participants: BTreeSet<String>,
+    /// Remote mailboxes, `domain:port`, sorted.
+    pub endpoints: BTreeSet<String>,
+    /// The sender of the first slate stored under the txid, and when.
+    pub origin: Option<(String, u64)>,
+    /// When the other party's first slate was stored.
+    pub answered_ns: Option<u64>,
+    pub created_ns: u64,
+    /// The retention after the last link was added; the sweep removes the record then.
+    pub expires_ns: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub enum TxLinkRecord {
+    V1(TxLinkV1),
+}
+
+/// A message as the front-end mirror holds it: everything but the body.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub struct LoggedPut {
+    pub id: u64,
+    pub queue: String,
+    pub sender_key: String,
+    pub txid: Option<String>,
+    pub bytes: u32,
+    pub posted_ns: u64,
+    pub expires_ns: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub enum LoggedChange {
+    Put(LoggedPut),
+    Removed { queue: String, id: u64 },
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChangeV1 {
+    pub at_ns: u64,
+    pub change: LoggedChange,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub enum ChangeRecord {
+    V1(ChangeV1),
+}
+
+candid_storable!(MetaRecord, MessageRecord, ForwardRecord, TombstoneRecord, TxLinkRecord, ChangeRecord);
 
 /// A message in a mailbox: ordered by queue, then id. Bytes: the id (8, big-endian), then the queue.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

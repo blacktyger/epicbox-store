@@ -9,6 +9,7 @@
 //! the key in `from`; the queue is the key in `str.destination.public_key`; messages wait until
 //! `Made` or 7 days.
 
+pub mod frontend;
 pub mod http;
 pub mod inspect;
 pub mod layout;
@@ -18,6 +19,10 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use candid::Principal;
+use frontend::{
+    CancelWrite, FeCancel, FeChanges, FeForward, FeMessage, FePut, FePutResult, FeStats, ForwardResult, ForwardRow,
+    QueueIds, Snapshot, TxInfo,
+};
 use ic_stable_structures::DefaultMemoryImpl;
 use store::{
     Delivery, ForwardFailure, LegacyState, Outbound, OwnerPull, PostSlate, REPLY_BYTES, SignedMade, SignedPull, State,
@@ -291,6 +296,138 @@ fn post_upgrade() {
         "post_upgrade: migrated={migrated} held={held} instructions={}",
         ic_cdk::api::instruction_counter()
     );
+}
+
+/// The canister and core versions, and the front-end API version.
+#[ic_cdk::query]
+fn version() -> frontend::Version {
+    frontend::version()
+}
+
+/// Replaces the principals that may call the `fe_*` methods. Controllers only.
+#[ic_cdk::update]
+fn set_frontends(frontends: Vec<Principal>) -> Result<(), String> {
+    require_controller()?;
+    with_state_mut(|s| s.set_frontends(&frontends));
+    Ok(())
+}
+
+#[ic_cdk::query]
+fn frontends() -> Vec<Principal> {
+    with_state(|s| s.frontends())
+}
+
+/// The most bytes of `str` the store holds, messages and forwards together. Controllers only.
+#[ic_cdk::update]
+fn set_max_bytes(max_bytes: u64) -> Result<(), String> {
+    require_controller()?;
+    with_state_mut(|s| s.set_max_bytes(max_bytes));
+    Ok(())
+}
+
+/// The fe_* gate: callers in the `frontends` set only. Queries check here too, since
+/// `inspect_message` sees ingress updates only.
+fn require_frontend() -> Result<(), String> {
+    if with_state(|s| s.is_frontend(&caller())) { Ok(()) } else { Err("Unauthorized.".into()) }
+}
+
+#[ic_cdk::update]
+fn fe_put(put: FePut) -> Result<FePutResult, String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_put(put, caller(), now_ns()))
+}
+
+#[ic_cdk::update]
+fn fe_put_forward(forward: FeForward) -> Result<bool, String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_put_forward(forward, caller(), now_ns()))
+}
+
+#[ic_cdk::query]
+fn fe_snapshot(after: Option<u64>, limit: u32) -> Result<Snapshot, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_snapshot(after, limit, now_ns())))
+}
+
+#[ic_cdk::query]
+fn fe_changes(seq: u64) -> FeChanges {
+    if let Err(e) = require_frontend() {
+        return FeChanges::Err(e);
+    }
+    with_state(|s| s.fe_changes(seq))
+}
+
+#[ic_cdk::query]
+fn fe_fetch(ids: Vec<u64>) -> Result<Vec<FeMessage>, String> {
+    require_frontend()?;
+    with_state(|s| s.fe_fetch(&ids, now_ns()))
+}
+
+#[ic_cdk::update]
+fn fe_ack(acks: Vec<QueueIds>) -> Result<u64, String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_ack(&acks, now_ns()))
+}
+
+#[ic_cdk::query]
+fn fe_forward_peers_due() -> Result<Vec<String>, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_forward_peers_due(now_ns())))
+}
+
+#[ic_cdk::query]
+fn fe_forwards_due(peer: String, limit: u32) -> Result<Vec<ForwardRow>, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_forwards_due(&peer, limit, now_ns())))
+}
+
+#[ic_cdk::update]
+fn fe_forward_results(results: Vec<ForwardResult>) -> Result<(), String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_forward_results(&results))
+}
+
+#[ic_cdk::query]
+fn fe_tx_info(txid: String) -> Result<TxInfo, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_tx_info(&txid)))
+}
+
+#[ic_cdk::update]
+fn fe_cancel(cancel: FeCancel) -> Result<CancelWrite, String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_cancel(&cancel, caller(), now_ns()))
+}
+
+#[ic_cdk::query]
+fn fe_pending_cancels(receiver: String) -> Result<Vec<String>, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_pending_cancels(&receiver)))
+}
+
+#[ic_cdk::update]
+fn fe_ack_cancel(receiver: String, txid: String) -> Result<(), String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_ack_cancel(&receiver, &txid));
+    Ok(())
+}
+
+#[ic_cdk::update]
+fn fe_use_challenge(key: String, expires_ns: u64) -> Result<bool, String> {
+    require_frontend()?;
+    with_state_mut(|s| s.fe_use_challenge(&key, expires_ns, now_ns()))
+}
+
+#[ic_cdk::query]
+fn fe_stats() -> Result<FeStats, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_stats(now_ns())))
+}
+
+#[ic_cdk::query]
+fn fe_unanswered(before_ns: u64) -> Result<u64, String> {
+    require_frontend()?;
+    Ok(with_state(|s| s.fe_unanswered(before_ns)))
 }
 
 ic_cdk::export_candid!();
