@@ -382,6 +382,7 @@ dependencies = [
 [[package]]
 name = "epicmail-core"
 version = "0.1.0"
+source = "git+https://github.com/BTLabsUK/epicmail.git?rev=109950c12bdb304229fc6c88a3982036182cff72#109950c12bdb304229fc6c88a3982036182cff72"
 dependencies = [
  "bs58",
  "k256",

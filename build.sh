@@ -8,10 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 here="$(pwd -P)"
 cargo_home="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
-# epicmail-core is a path dependency on the Epicmail checkout beside this one (Cargo.toml); the
-# module hash depends on its commit, which DEPLOYMENTS.md records with each build.
-core_root="$(cd "$here/../../epicmail" && pwd -P)"
-export RUSTFLAGS="--remap-path-prefix=$here=/epicbox-store --remap-path-prefix=$core_root=/epicmail --remap-path-prefix=$cargo_home=/cargo"
+# epicmail-core comes from the Epicmail repository at the commit Cargo.toml pins; cargo keeps its
+# checkout under the cargo home.
+export RUSTFLAGS="--remap-path-prefix=$here=/epicbox-store --remap-path-prefix=$cargo_home=/cargo"
 export CARGO_TARGET_DIR="$here/target"
 cargo build --release --locked --target wasm32-unknown-unknown
 sha256sum target/wasm32-unknown-unknown/release/epicbox_store.wasm

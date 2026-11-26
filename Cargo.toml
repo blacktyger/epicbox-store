@@ -19,7 +19,7 @@ sha2 = { version = "0.11", default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 ic-cdk-timers = "1.0.1"
 ic-stable-structures = "0.7"
-epicmail-core = { path = "../../epicmail/crates/epicmail-core", default-features = false, features = ["k256"] }
+epicmail-core = { git = "https://github.com/BTLabsUK/epicmail.git", rev = "109950c12bdb304229fc6c88a3982036182cff72", default-features = false, features = ["k256"] }
 
 [profile.release]
 opt-level = "s"
